@@ -1,0 +1,96 @@
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix time: <http://lv2plug.in/ns/ext/time#> .
+@prefix units: <http://lv2plug.in/ns/extensions/units#> .
+@prefix urid: <http://lv2plug.in/ns/ext/urid#> .
+@prefix ld: <https://github.com/D35P4C1T0/light-deesser#> .
+
+ld:stereo a lv2:Plugin, lv2:DynamicsPlugin ;
+    doap:name "Light Deesser" ;
+    lv2:optionalFeature urid:map, lv2:hardRTCapable ;
+    lv2:port ld:on, ld:processing, ld:intensity, ld:sharpness, ld:band, ld:quality,
+        ld:mix, ld:makeup, ld:mode, ld:bypass, ld:latency, ld:events,
+        ld:in_l, ld:out_l, ld:in_r, ld:out_r .
+
+ld:mono a lv2:Plugin, lv2:DynamicsPlugin ;
+    doap:name "Light Deesser (Mono)" ;
+    lv2:optionalFeature urid:map, lv2:hardRTCapable ;
+    lv2:port ld:on, ld:processing, ld:intensity, ld:sharpness, ld:band, ld:quality,
+        ld:mix, ld:makeup, ld:mode, ld:bypass, ld:latency, ld:events, ld:in, ld:out .
+
+ld:on a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 0 ; lv2:symbol "on" ; lv2:name "On" ;
+    lv2:portProperty lv2:toggled ; lv2:minimum 0 ; lv2:maximum 1 ; lv2:default 1 .
+
+ld:processing a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 1 ; lv2:symbol "processing" ; lv2:name "Processing" ;
+    units:unit units:db ; lv2:minimum -60 ; lv2:maximum 0 ; lv2:default -20 .
+
+ld:intensity a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 2 ; lv2:symbol "intensity" ; lv2:name "Intensity" ;
+    lv2:minimum 1 ; lv2:maximum 10 ; lv2:default 4 .
+
+ld:sharpness a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 3 ; lv2:symbol "sharpness" ; lv2:name "Sharpness" ;
+    lv2:minimum 0 ; lv2:maximum 20 ; lv2:default 10 .
+
+ld:band a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 4 ; lv2:symbol "band" ; lv2:name "Frequency Range" ;
+    lv2:portProperty lv2:integer, lv2:enumeration ;
+    lv2:minimum 0 ; lv2:maximum 3 ; lv2:default 2 ;
+    lv2:scalePoint [ rdfs:label "Low-Hi" ; rdf:value 0 ],
+        [ rdfs:label "Mid-Hi" ; rdf:value 1 ], [ rdfs:label "High" ; rdf:value 2 ],
+        [ rdfs:label "Hi-End" ; rdf:value 3 ] .
+
+ld:quality a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 5 ; lv2:symbol "quality" ; lv2:name "Quality" ;
+    lv2:portProperty lv2:integer, lv2:enumeration ;
+    lv2:minimum 0 ; lv2:maximum 3 ; lv2:default 1 ;
+    lv2:scalePoint [ rdfs:label "Standard" ; rdf:value 0 ],
+        [ rdfs:label "Good" ; rdf:value 1 ], [ rdfs:label "Great" ; rdf:value 2 ],
+        [ rdfs:label "Ultra" ; rdf:value 3 ] .
+
+ld:mix a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 6 ; lv2:symbol "mix" ; lv2:name "Mix" ;
+    units:unit units:pc ; lv2:minimum 0 ; lv2:maximum 100 ; lv2:default 100 .
+
+ld:makeup a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 7 ; lv2:symbol "makeup" ; lv2:name "Make Up" ;
+    units:unit units:db ; lv2:minimum -10 ; lv2:maximum 20 ; lv2:default 0 .
+
+ld:mode a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 8 ; lv2:symbol "mode" ; lv2:name "Output Mode" ;
+    lv2:portProperty lv2:integer, lv2:enumeration ;
+    lv2:minimum 0 ; lv2:maximum 2 ; lv2:default 0 ;
+    lv2:scalePoint [ rdfs:label "Normal" ; rdf:value 0 ],
+        [ rdfs:label "Diff" ; rdf:value 1 ], [ rdfs:label "Filter" ; rdf:value 2 ] .
+
+ld:bypass a lv2:InputPort, lv2:ControlPort ;
+    lv2:index 9 ; lv2:symbol "bypass" ; lv2:name "Bypass" ;
+    lv2:portProperty lv2:toggled ; lv2:minimum 0 ; lv2:maximum 1 ; lv2:default 0 .
+
+ld:latency a lv2:OutputPort, lv2:ControlPort ;
+    lv2:index 10 ; lv2:symbol "latency" ; lv2:name "Latency" ;
+    lv2:designation lv2:latency ; lv2:portProperty lv2:integer, lv2:reportsLatency ;
+    units:unit units:frame .
+
+ld:events a lv2:InputPort, atom:AtomPort ;
+    lv2:index 11 ; lv2:symbol "events" ; lv2:name "Transport" ;
+    lv2:portProperty lv2:connectionOptional ;
+    atom:bufferType atom:Sequence ; atom:supports time:Position .
+
+ld:in a lv2:InputPort, lv2:AudioPort ;
+    lv2:index 12 ; lv2:symbol "in" ; lv2:name "Input" .
+ld:out a lv2:OutputPort, lv2:AudioPort ;
+    lv2:index 13 ; lv2:symbol "out" ; lv2:name "Output" .
+ld:in_l a lv2:InputPort, lv2:AudioPort ;
+    lv2:index 12 ; lv2:symbol "in_l" ; lv2:name "Left Input" .
+ld:out_l a lv2:OutputPort, lv2:AudioPort ;
+    lv2:index 13 ; lv2:symbol "out_l" ; lv2:name "Left Output" .
+ld:in_r a lv2:InputPort, lv2:AudioPort ;
+    lv2:index 14 ; lv2:symbol "in_r" ; lv2:name "Right Input" .
+ld:out_r a lv2:OutputPort, lv2:AudioPort ;
+    lv2:index 15 ; lv2:symbol "out_r" ; lv2:name "Right Output" .
