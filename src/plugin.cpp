@@ -7,6 +7,7 @@
 #include <atomic>
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include <xmmintrin.h>
+#include "vst_editor.h"
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -132,6 +133,12 @@ class Processor final : public AudioEffect
             dsp.transport(data.processContext->state & ProcessContext::kPlaying);
         dsp.process(in.channelBuffers32, out.channelBuffers32, in.numChannels, data.numSamples);
         _mm_setcsr(csr);
+        if (data.outputParameterChanges)
+        {
+            int32 index = 0;
+            if (auto queue = data.outputParameterChanges->addParameterData(reductionId, index))
+                queue->addPoint(data.numSamples - 1, std::min(1., dsp.meter / 100.), index);
+        }
         out.silenceFlags = 0;
         return kResultOk;
     }
@@ -175,6 +182,10 @@ class Controller final : public EditController
 {
   public:
     static FUnknown* create(void*) { return static_cast<IEditController*>(new Controller); }
+    IPlugView* PLUGIN_API createView(FIDString name) override
+    {
+        return name && !std::strcmp(name, ViewType::kEditor) ? new View(this) : nullptr;
+    }
     tresult PLUGIN_API initialize(FUnknown* context) override
     {
         auto r = EditController::initialize(context);
@@ -204,6 +215,10 @@ class Controller final : public EditController
         numeric(7, u"Make Up", u"dB", -10, 20);
         list(8, u"Output Mode", {u"normal", u"diff", u"filter"}, 0);
         list(9, u"Bypass", {u"Off", u"On"}, ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass);
+        auto meter = new RangeParameter(u"S Gain Reduction", reductionId, u"dB", 0, 100, 0, 0,
+                                        ParameterInfo::kIsReadOnly);
+        meter->setPrecision(1);
+        parameters.addParameter(meter);
         return kResultOk;
     }
     tresult PLUGIN_API setComponentState(IBStream* stream) override

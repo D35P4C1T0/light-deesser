@@ -54,14 +54,24 @@ static Steinberg_Vst_IParamValueQueueVtbl queueMethods = {
         *value = static_cast<Queue*>(self)->value;
         return Steinberg_kResultOk;
     },
-    nullptr};
+    [](void* self, Int, double value, Int* index) -> Result {
+        static_cast<Queue*>(self)->value = value;
+        *index = 0;
+        return Steinberg_kResultOk;
+    }};
 static Steinberg_Vst_IParameterChangesVtbl changesMethods = {
     nullptr,
     nullptr,
     nullptr,
     [](void* self) -> Int { return static_cast<Int>(static_cast<Changes*>(self)->queues.size()); },
     [](void* self, Int index) -> QueueInterface* { return &static_cast<Changes*>(self)->queues.at(index); },
-    nullptr};
+    [](void* self, const Steinberg_Vst_ParamID* id, Int* index) -> QueueInterface* {
+        auto& queues = static_cast<Changes*>(self)->queues;
+        if (queues.empty() || queues[0].id != *id)
+            return nullptr;
+        *index = 0;
+        return &queues[0];
+    }};
 
 static std::string ascii(const Steinberg_Vst_TChar* source)
 {
@@ -129,6 +139,8 @@ static void render(Steinberg_Vst_IComponent* component, Steinberg_Vst_IAudioProc
     context.sampleRate = rate;
     Steinberg_Vst_ProcessData data{0,          format,  0,       1,       1,       &inputBus,
                                    &outputBus, nullptr, nullptr, nullptr, nullptr, &context};
+    Changes outputChanges{{&changesMethods}, {{{&queueMethods}, 0x47524442, 0}}};
+    data.outputParameterChanges = &outputChanges;
     steady_clock::duration elapsed{};
     for (int pass = 0; pass < repeats; ++pass)
     {
@@ -162,6 +174,7 @@ static void render(Steinberg_Vst_IComponent* component, Steinberg_Vst_IAudioProc
 
     std::ofstream output(argv[3], std::ios::binary);
     require(bool(output.write(reinterpret_cast<const char*>(result.data()), bytes)), "Cannot write output");
+    std::printf("reduction %.4f\n", outputChanges.queues[0].value * 100);
     std::printf("ns/frame %.3f\n",
                 duration<double, std::nano>(elapsed).count() / (samples.size() / channels) / repeats);
     CALL(processor, setProcessing, 0);

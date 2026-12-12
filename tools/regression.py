@@ -81,6 +81,17 @@ def main(probe, plugin):
     with tempfile.TemporaryDirectory() as directory:
         for index, (digest, case) in enumerate(zip(expected, cases(), strict=True), 1):
             total += check(probe, plugin, Path(directory), index, digest, *case)
+        # Exercise the right channel alone, then verify bypass clears the meter.
+        source = Path(directory) / "tone.raw"
+        tone = array("f", (x for i in range(25600) for x in (0, .75 * math.sin(math.pi*i/4))))
+        source.write_bytes(tone.tobytes())
+        for bypass in (0, 1):
+            cmd = [probe, plugin, source, Path(directory) / "out.raw", 48000, 2, 256, 32, 1,
+                   "@24576", f"1652125811={bypass}"]
+            log = subprocess.check_output(list(map(str, cmd)), text=True)
+            db = float(log.split("reduction ")[1].split()[0])
+            if abs(db - (0 if bypass else 10.235)) > .01:
+                raise AssertionError(f"Unexpected gain reduction {db} dB with bypass={bypass}")
     print(f"{len(expected)} cases passed, {total:,} float samples verified")
 
 

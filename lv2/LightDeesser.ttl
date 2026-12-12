@@ -1,3 +1,4 @@
+@prefix ui: <http://lv2plug.in/ns/extensions/ui#> .
 @prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 @prefix doap: <http://usefulinc.com/ns/doap#> .
 @prefix lv2: <http://lv2plug.in/ns/lv2core#> .
@@ -9,17 +10,19 @@
 @prefix ld: <https://github.com/D35P4C1T0/light-deesser#> .
 
 ld:stereo a lv2:Plugin, lv2:DynamicsPlugin ;
+    ui:ui ld:editor ;
     doap:name "Light Deesser" ;
     lv2:optionalFeature urid:map, lv2:hardRTCapable ;
     lv2:port ld:on, ld:processing, ld:intensity, ld:sharpness, ld:band, ld:quality,
         ld:mix, ld:makeup, ld:mode, ld:bypass, ld:latency, ld:events,
-        ld:in_l, ld:out_l, ld:in_r, ld:out_r .
+        ld:in_l, ld:out_l, ld:in_r, ld:out_r, ld:stereo_gr .
 
 ld:mono a lv2:Plugin, lv2:DynamicsPlugin ;
+    ui:ui ld:editor ;
     doap:name "Light Deesser (Mono)" ;
     lv2:optionalFeature urid:map, lv2:hardRTCapable ;
     lv2:port ld:on, ld:processing, ld:intensity, ld:sharpness, ld:band, ld:quality,
-        ld:mix, ld:makeup, ld:mode, ld:bypass, ld:latency, ld:events, ld:in, ld:out .
+        ld:mix, ld:makeup, ld:mode, ld:bypass, ld:latency, ld:events, ld:in, ld:out, ld:mono_gr .
 
 ld:on a lv2:InputPort, lv2:ControlPort ;
     lv2:index 0 ; lv2:symbol "on" ; lv2:name "On" ;
@@ -94,3 +97,18 @@ ld:in_r a lv2:InputPort, lv2:AudioPort ;
     lv2:index 14 ; lv2:symbol "in_r" ; lv2:name "Right Input" .
 ld:out_r a lv2:OutputPort, lv2:AudioPort ;
     lv2:index 15 ; lv2:symbol "out_r" ; lv2:name "Right Output" .
+
+ld:mono_gr a lv2:OutputPort, lv2:ControlPort ;
+    lv2:index 14 ; lv2:symbol "reduction" ; lv2:name "S Gain Reduction" ;
+    units:unit units:db ; lv2:minimum 0 ; lv2:maximum 100 .
+
+ld:stereo_gr a lv2:OutputPort, lv2:ControlPort ;
+    lv2:index 16 ; lv2:symbol "reduction" ; lv2:name "S Gain Reduction" ;
+    units:unit units:db ; lv2:minimum 0 ; lv2:maximum 100 .
+
+ld:editor a ui:X11UI ;
+    lv2:requiredFeature ui:parent, ui:idleInterface ;
+    lv2:optionalFeature ui:fixedSize, ui:touch ;
+    lv2:extensionData ui:idleInterface ;
+    ui:portNotification [ ui:plugin ld:mono ; lv2:symbol "reduction" ; ui:protocol ui:floatProtocol ],
+                        [ ui:plugin ld:stereo ; lv2:symbol "reduction" ; ui:protocol ui:floatProtocol ] .

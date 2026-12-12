@@ -24,7 +24,7 @@ int main(int argc, char** argv)
                                                  : "https://github.com/D35P4C1T0/light-deesser#stereo");
     auto plugin = lilv_plugins_get_by_uri(lilv_world_get_all_plugins(world), uri);
     lilv_node_free(uri);
-    if (!plugin || lilv_plugin_get_num_ports(plugin) != 12 + 2 * channels ||
+    if (!plugin || lilv_plugin_get_num_ports(plugin) != 13 + 2 * channels ||
         !lilv_plugin_has_latency(plugin) || lilv_plugin_get_latency_port_index(plugin) != 10)
         return 1;
 
@@ -38,11 +38,13 @@ int main(int argc, char** argv)
     auto instance = lilv_plugin_instantiate(plugin, std::stod(argv[4]), features);
     if (!instance)
         return 1;
-    float ports[16]{};
+    float ports[17]{};
     lilv_plugin_get_port_ranges_float(plugin, nullptr, nullptr, ports);
     for (unsigned i = 0; i <= 10; ++i)
         lilv_instance_connect_port(instance, i, &ports[i]);
 
+    float meter = 0;
+    lilv_instance_connect_port(instance, 12 + 2 * channels, &meter);
     LV2_Atom_Forge forge;
     lv2_atom_forge_init(&forge, &map);
     alignas(8) uint8_t events[256];
@@ -101,11 +103,14 @@ int main(int argc, char** argv)
             for (int c = 0; c < channels; ++c)
                 planar[c * block + i] = audio[i * channels + c];
         lilv_instance_run(instance, count);
+        if (!std::isfinite(meter) || meter < 0 || (ports[9] >= .5f && meter != 0))
+            return 1;
         for (int i = 0; i < count; ++i)
             for (int c = 0; c < channels; ++c)
                 audio[i * channels + c] = planar[c * block + i];
         output.write(reinterpret_cast<char*>(audio.data()), input.gcount());
     }
+    std::printf("reduction %.4f\n", meter);
     std::printf("latency %.0f\n", ports[10]);
     lilv_instance_deactivate(instance);
     lilv_instance_free(instance);

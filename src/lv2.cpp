@@ -19,7 +19,7 @@ struct Instance
     light::DSP dsp;
     light::Settings last{};
     float* controls[10]{};
-    float* latency{};
+    float *latency{}, *meter{};
     const LV2_Atom_Sequence* events{};
     float* in[2]{};
     float* out[2]{};
@@ -96,6 +96,8 @@ void connect(LV2_Handle handle, uint32_t port, void* buffer)
         p.latency = samples;
     else if (port == 11)
         p.events = static_cast<const LV2_Atom_Sequence*>(buffer);
+    else if (port == 12 + 2 * p.channels)
+        p.meter = samples;
     else if (port < 16)
         (port % 2 ? p.out : p.in)[(port - 12) / 2] = samples;
 }
@@ -113,7 +115,11 @@ void run(LV2_Handle handle, uint32_t count)
     auto& p = *static_cast<Instance*>(handle);
     *p.latency = 70;
     if (!count)
+    {
+        if (p.meter)
+            *p.meter = p.dsp.meter;
         return;
+    }
     auto csr = _mm_getcsr();
     _mm_setcsr(csr | 0x8040);
     auto settings = p.settings();
@@ -126,6 +132,8 @@ void run(LV2_Handle handle, uint32_t count)
         p.updateTransport();
     p.dsp.transport(p.playing);
     p.dsp.process(p.in, p.out, p.channels, count);
+    if (p.meter)
+        *p.meter = p.dsp.meter;
     _mm_setcsr(csr);
 }
 

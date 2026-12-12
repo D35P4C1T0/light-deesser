@@ -107,6 +107,7 @@ struct Compressor
 {
     Ramp threshold{0}, ratio{1}, knee{0}, attack{0}, release{0};
     float env[2][3]{};
+    float peak = 0;
     double scale = 0;
     float rise = 0, fall = 0, slope = 0, quiet = 0;
     void configure(double hz, float db, float r, float width, bool reset)
@@ -175,6 +176,7 @@ struct Compressor
                 e = reduction + (e - reduction) * (reduction > e ? rise : fall);
                 reduction = e;
             }
+            peak = std::max(peak, reduction);
             float gain = reduction == 0 ? 1.f : reduction < 100 ? std::pow(10.f, -reduction * .05f) : 0.f;
             out[i] = x[i] * gain;
         }
@@ -209,6 +211,7 @@ struct DSP
     double rate = 0;
     bool bypass = false;
     bool playing = false;
+    float meter = 0;
 
     void transport(bool moving)
     {
@@ -324,6 +327,7 @@ struct DSP
     }
     void process(float** in, float** out, int channels, int count)
     {
+        comp.peak = 0;
         switch (quality)
         {
         case 0:
@@ -339,6 +343,8 @@ struct DSP
             render<3>(in, out, channels, count);
             break;
         }
+        // Catch short S sounds between redraws with a 30 dB/s fallback.
+        meter = bypass || !on.value ? 0.f : std::max(comp.peak, meter - float(30 * double(count) / rate));
     }
 };
 } // namespace light

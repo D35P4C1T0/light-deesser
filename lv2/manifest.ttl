@@ -1,3 +1,4 @@
+@prefix ui: <http://lv2plug.in/ns/extensions/ui#> .
 @prefix lv2: <http://lv2plug.in/ns/lv2core#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix ld: <https://github.com/D35P4C1T0/light-deesser#> .
@@ -8,4 +9,8 @@ ld:stereo a lv2:Plugin ;
 
 ld:mono a lv2:Plugin ;
     lv2:binary <LightDeesser.so> ;
+    rdfs:seeAlso <LightDeesser.ttl> .
+
+ld:editor a ui:X11UI ;
+    ui:binary <LightDeesserUI.so> ;
     rdfs:seeAlso <LightDeesser.ttl> .
