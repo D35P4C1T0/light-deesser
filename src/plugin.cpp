@@ -6,7 +6,6 @@
 #include "pluginterfaces/base/ibstream.h"
 #include <atomic>
 #include "pluginterfaces/vst/ivstprocesscontext.h"
-#include <xmmintrin.h>
 #include "vst_editor.h"
 
 using namespace Steinberg;
@@ -125,14 +124,12 @@ class Processor final : public AudioEffect
         if (data.symbolicSampleSize != kSample32 || in.numChannels < 1 || in.numChannels > 2 ||
             in.numChannels != out.numChannels)
             return kResultFalse;
-        auto csr = _mm_getcsr();
-        _mm_setcsr(csr | 0x8040); // Flush subnormals only during audio processing.
+        ScopedFlushSubnormals flush;
         if (changed.load(std::memory_order_acquire) && changed.exchange(false))
             dsp.configure(settings(snapshot()), processSetup.sampleRate);
         if (data.processContext)
             dsp.transport(data.processContext->state & ProcessContext::kPlaying);
         dsp.process(in.channelBuffers32, out.channelBuffers32, in.numChannels, data.numSamples);
-        _mm_setcsr(csr);
         if (data.outputParameterChanges)
         {
             int32 index = 0;

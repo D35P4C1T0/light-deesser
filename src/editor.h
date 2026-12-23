@@ -16,8 +16,10 @@ class Editor
   protected:
     virtual void gesture(int index, bool begin) = 0;
     virtual void write(int index, float value) = 0;
+    virtual void poll() {}
 
   private:
+    friend struct EditorMacAccess;
     struct WindowData;
     WindowData* window = nullptr;
     float values[11] = {1, -20, 4, 10, 2, 1, 100, 0, 0, 0, 0};

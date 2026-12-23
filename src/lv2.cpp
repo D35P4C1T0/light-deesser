@@ -5,7 +5,6 @@
 #include <lv2/urid/urid.h>
 #include <cstring>
 #include <new>
-#include <xmmintrin.h>
 
 namespace
 {
@@ -120,8 +119,7 @@ void run(LV2_Handle handle, uint32_t count)
             *p.meter = p.dsp.meter;
         return;
     }
-    auto csr = _mm_getcsr();
-    _mm_setcsr(csr | 0x8040);
+    light::ScopedFlushSubnormals flush;
     auto settings = p.settings();
     if (settings != p.last)
     {
@@ -134,7 +132,6 @@ void run(LV2_Handle handle, uint32_t count)
     p.dsp.process(p.in, p.out, p.channels, count);
     if (p.meter)
         *p.meter = p.dsp.meter;
-    _mm_setcsr(csr);
 }
 
 void cleanup(LV2_Handle handle)

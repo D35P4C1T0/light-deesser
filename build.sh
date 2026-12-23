@@ -12,6 +12,9 @@ fi
 cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native
 resources=build/native/VST3/Release/LightDeesser.vst3/Contents/Resources
+mkdir -p "$resources"
 cp build/sdk/LICENSE.txt "$resources/Steinberg-MIT.txt"
 sed -n '1,/^ \*\//p' src/detector_log.h > "$resources/SunPro.txt"
-cp "$resources/SunPro.txt" build/native/lv2/LightDeesser.lv2/
+if [ -d build/native/lv2/LightDeesser.lv2 ]; then
+    cp "$resources/SunPro.txt" build/native/lv2/LightDeesser.lv2/
+fi

@@ -190,10 +190,18 @@ int main(int argc, char** argv)
     auto symbol = [module](const char* name) { return dlsym(module, name); };
     auto init = reinterpret_cast<bool (*)(void*)>(symbol("ModuleEntry"));
     auto exitModule = reinterpret_cast<bool (*)()>(symbol("ModuleExit"));
-    require(init && init(module), "ModuleEntry failed");
+    if (init)
+    {
+        require(init(module), "ModuleEntry failed");
+        require(exitModule, "Missing ModuleExit");
+    }
+    else
+    {
+        auto bInit = reinterpret_cast<bool (*)(void*)>(symbol("bundleEntry"));
+        require(bInit && bInit(nullptr), "ModuleEntry/bundleEntry failed");
+    }
     auto getFactory = reinterpret_cast<Steinberg_IPluginFactory* (*)()>(symbol("GetPluginFactory"));
     require(getFactory, "Missing factory");
-    require(exitModule, "Missing ModuleExit");
     auto* factory = getFactory();
     require(factory, "Null factory");
 
@@ -302,6 +310,7 @@ int main(int argc, char** argv)
     OK(CALL(component, terminate));
     CALL(component, release);
     CALL(factory, release);
-    require(exitModule(), "Module exit failed");
+    if (exitModule)
+        require(exitModule(), "Module exit failed");
     dlclose(module);
 }
