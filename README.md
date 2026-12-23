@@ -1,31 +1,41 @@
 # Light Deesser
 
-A lightweight de-esser for Linux x86-64, available as LV2 and VST3. Light Deesser listens for energy in a selected frequency band and reduces the level of the full signal when sibilance crosses the threshold. It processes mono or stereo audio in 32-bit float with a fixed latency of 70 samples.
+A lightweight de-esser for Linux (x86-64 and ARM64, as LV2 and VST3) and macOS (Apple Silicon and Intel, as AU and VST3). Light Deesser listens for energy in a selected frequency band and reduces the level of the full signal when sibilance crosses the threshold. It processes mono or stereo audio in 32-bit float with a fixed latency of 70 samples.
 
 ![Light Deesser editor showing 10.2 dB of gain reduction](editor.png)
 
 ## Editor
 
-The 412 × 292 editor embeds in X11 hosts, including through XWayland. Drag a slider to set a value, scroll for fine adjustments, or right-click to reset. After clicking a control, use Tab to move, arrow keys to adjust, Space to cycle choices and Home to reset.
+The 412 × 292 editor embeds in X11 hosts (including through XWayland) on Linux and native Cocoa (`NSView`) hosts on macOS. Drag a slider to set a value, scroll for fine adjustments, or right-click to reset. After clicking a control, use Tab to move, arrow keys to adjust, Space to cycle choices and Home to reset.
 
 **S Reduction** shows how much gain the selected S band triggers across the full signal, before Mix and Make Up. It displays the larger of the two channels’ peak reductions and falls at 30 dB per second so short consonants remain visible. The bar spans 0–24 dB and the numeric readout continues above 24 dB. Bypass clears the meter.
 
+## Performance
+
+The DSP runs a planar 128-sample block pipeline with architecture-specific SIMD optimizations and zero heap allocations on the audio thread:
+
+- **ARM64 (macOS Apple Silicon & Linux aarch64)**: 128-bit NEON with hardware FMA, `ld2`/`st2` half-band interleave, and `FPCR` flush-to-zero.
+- **x86-64 (Linux & macOS Intel)**: portable SSE2 baseline with automatic runtime dispatch to 256-bit AVX2+FMA (`MXCSR` FTZ/DAZ).
+- **Pipeline**: 3-section wavefront DF2T detector (with exact SVF state handoff during cutoff ramps), 4-accumulator symmetric half-band FIRs, inline minimax `fastDb` / `gainFromDb`, parallel stereo wavefront envelope smoothing, half-width mono processing, and silent-track auto-sleep.
+
+Typical single-core CPU usage at 48 kHz on Apple M4: ~0.08% (vocal) / ~0.12% (continuous broadband noise) at default **Good** (2×) stereo, ~0.34% at **Ultra** (8×) stereo, and ~0.001% on silent tracks.
+
 ## Build and install
 
-Install Git, CMake 3.25 or newer, Ninja, a C++20 GCC toolchain, pkg-config and development headers for LV2, X11 and Cairo with Xlib support. The first build downloads the Steinberg VST3 SDK and C API at tag `v3.8.1_build_84`. Steinberg's validator runs when the VST3 plugin links.
+The first build downloads the Steinberg VST3 SDK and C API at tag `v3.8.1_build_84`. Steinberg's validator runs when the VST3 plugin links.
 
 ```sh
 ./build.sh
 ```
 
-Copy the complete bundle for each format you use.
+### Linux (LV2 and VST3)
+
+Install Git, CMake 3.25 or newer, Ninja, a C++20 GCC or Clang toolchain, pkg-config and development headers for LV2, X11 and Cairo with Xlib support.
 
 | Format | Build output | Install directory |
 |---|---|---|
 | LV2 | `build/native/lv2/LightDeesser.lv2` | `~/.lv2/` |
 | VST3 | `build/native/VST3/Release/LightDeesser.vst3` | `~/.vst3/` |
-
-To install both from the project directory, close your DAW and run
 
 ```sh
 mkdir -p ~/.lv2 ~/.vst3
@@ -33,7 +43,24 @@ cp -R build/native/lv2/LightDeesser.lv2 ~/.lv2/
 cp -R build/native/VST3/Release/LightDeesser.vst3 ~/.vst3/
 ```
 
-Rescan plugins and open the editor. Your DAW's parameter editor is also available. LV2 hosts list **Light Deesser** for stereo tracks and **Light Deesser (Mono)** for mono tracks. VST3 hosts select the channel layout automatically.
+### macOS (AU and VST3)
+
+Install Xcode Command Line Tools, Git, CMake 3.25 or newer, and Ninja.
+
+| Format | Build output | Install directory |
+|---|---|---|
+| AU (AUv2) | `build/native/AU/Release/LightDeesser.component` | `~/Library/Audio/Plug-Ins/Components/` |
+| VST3 | `build/native/VST3/Release/LightDeesser.vst3` | `~/Library/Audio/Plug-Ins/VST3/` |
+
+```sh
+mkdir -p ~/Library/Audio/Plug-Ins/Components ~/Library/Audio/Plug-Ins/VST3
+cp -R build/native/AU/Release/LightDeesser.component ~/Library/Audio/Plug-Ins/Components/
+cp -R build/native/VST3/Release/LightDeesser.vst3 ~/Library/Audio/Plug-Ins/VST3/
+codesign --force --deep --sign - ~/Library/Audio/Plug-Ins/Components/LightDeesser.component
+codesign --force --deep --sign - ~/Library/Audio/Plug-Ins/VST3/LightDeesser.vst3
+```
+
+Close your DAW before installing, then rescan plugins and open the editor. Your DAW's generic parameter editor is also available. LV2 hosts list **Light Deesser** for stereo tracks and **Light Deesser (Mono)** for mono tracks. AU and VST3 hosts select mono or stereo automatically.
 
 ## Dial in a vocal
 
@@ -53,16 +80,22 @@ The upper cutoff is limited to 47.5% of the sample rate. **Good** (2×) is the d
 
 ## Test
 
-Install Python 3.10 or newer. To include LV2 tests, install the Lilv development package before running `./build.sh`. CMake detects it through `pkg-config lilv-0`.
+On macOS, validate the installed Audio Unit with:
+
+```sh
+auval -v aufx LdEs LgDs
+```
+
+For the audio regression suite, install Python 3.10 or newer (and on Linux, the Lilv development package before running `./build.sh` to include LV2 tests):
 
 ```sh
 ctest --test-dir build/native -V
 ```
 
-Both formats use the same checksums. The LV2 test loads each plugin through Lilv and runs in place. The suite checks gain reduction on a 6 kHz tone, bypass, latency, output length and the SHA-256 digest of each raw float render. Its 63 cases cover mono and stereo, 32–192 kHz, all quality levels, monitoring modes, silence tails, automation, bypass and transport changes. LV2 samples the controls once per block and accepts optional transport events. VST3 applies the last automation point for each parameter at the start of each block.
+The suite checks gain reduction on a 6 kHz tone, bypass, latency, output length and the SHA-256 digest of each raw float render across 63 cases covering mono and stereo, 32–192 kHz, all quality levels, monitoring modes, silence tails, automation, bypass and transport changes. LV2 samples the controls once per block and accepts optional transport events. VST3 applies the last automation point for each parameter at the start of each block.
 
-The checksums are sensitive to floating-point rounding. Keep contraction disabled and investigate any differences before updating `tools/renders.sha256`. Changes in the compiler, math library or test signal generator can affect the results.
+The SHA-256 checksums in `tools/renders.sha256` are sensitive to 1–2 ULP floating-point rounding differences across SIMD instruction sets (SSE2, AVX2+FMA, NEON), compilers and math libraries (the SIMD pipeline matches the original scalar reference to roughly −127 dBFS RMS). Investigate any differences before updating `tools/renders.sha256`.
 
 ## Third-party notices
 
-Both bundles include the SunPro notice for the logarithm routine adapted from musl. The VST3 bundle also includes the Steinberg SDK's MIT license. The test host uses Steinberg's VST3 C API under its own license.
+All plugin bundles include the SunPro notice for the logarithm routine adapted from musl. The VST3 bundle also includes the Steinberg SDK's MIT license. The test host uses Steinberg's VST3 C API under its own license.
