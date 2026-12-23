@@ -17,6 +17,17 @@ target_compile_options(LightDeesser PRIVATE -ffp-contract=off -fno-math-errno)
 if(APPLE)
     target_sources(LightDeesser PRIVATE src/editor_mac.mm)
     target_link_libraries(LightDeesser PRIVATE "-framework Cocoa")
+
+    add_library(LightDeesserAU MODULE src/au.mm src/editor_mac.mm)
+    target_compile_options(LightDeesserAU PRIVATE -ffp-contract=off -fno-math-errno)
+    target_link_libraries(LightDeesserAU PRIVATE
+        "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation" "-framework Cocoa")
+    set_target_properties(LightDeesserAU PROPERTIES
+        BUNDLE TRUE
+        BUNDLE_EXTENSION "component"
+        OUTPUT_NAME "LightDeesser"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/au/Info.plist"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/AU/$<CONFIG>")
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LV2 REQUIRED IMPORTED_TARGET lv2)

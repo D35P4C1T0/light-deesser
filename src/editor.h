@@ -6,6 +6,7 @@ namespace light
 class Editor
 {
   public:
+    virtual ~Editor() = default;
     static constexpr int width = 412, height = 292;
     bool open(uintptr_t parent);
     void close();

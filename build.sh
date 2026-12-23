@@ -18,3 +18,7 @@ sed -n '1,/^ \*\//p' src/detector_log.h > "$resources/SunPro.txt"
 if [ -d build/native/lv2/LightDeesser.lv2 ]; then
     cp "$resources/SunPro.txt" build/native/lv2/LightDeesser.lv2/
 fi
+if [ -d build/native/AU/Release/LightDeesser.component ]; then
+    mkdir -p build/native/AU/Release/LightDeesser.component/Contents/Resources
+    cp "$resources/SunPro.txt" build/native/AU/Release/LightDeesser.component/Contents/Resources/
+fi
