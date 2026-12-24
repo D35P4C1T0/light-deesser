@@ -7,7 +7,7 @@ class Editor
 {
   public:
     virtual ~Editor() = default;
-    static constexpr int width = 412, height = 292;
+    static constexpr int width = 520, height = 412;
     bool open(uintptr_t parent);
     void close();
     uintptr_t handle() const;
@@ -25,7 +25,9 @@ class Editor
     WindowData* window = nullptr;
     float values[11] = {1, -20, 4, 10, 2, 1, 100, 0, 0, 0, 0};
     bool dirty = true;
-    int drag = -1, focus = -1;
+    int drag = -1, focus = -1, hover = -1;
+    int dragStartY = 0;
+    float dragStartVal = 0;
     void change(int index, float value);
     void paint();
 };

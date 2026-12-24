@@ -2,11 +2,11 @@
 
 A lightweight, transparent split-band de-esser for Linux (x86-64 and ARM64, as LV2 and VST3) and macOS (Apple Silicon and Intel, as AU and VST3). Light Deesser isolates the selected sibilance band with a phase-coherent 4th-order Linkwitz-Riley crossover and attenuates only that band using a stereo-linked lookahead RMS detector, leaving vocal body and top-end air untouched. It processes mono or stereo audio in 32-bit float with constant latency across quality modes (70 samples + 4 ms lookahead, e.g. 262 samples at 48 kHz).
 
-![Light Deesser editor showing 10.2 dB of gain reduction](editor.png)
+<img src="editor.png" alt="Light Deesser editor showing 10.2 dB of gain reduction" width="520" />
 
 ## Editor
 
-The 412 × 292 editor embeds in X11 hosts (including through XWayland) on Linux and native Cocoa (`NSView`) hosts on macOS. Drag a slider to set a value, scroll for fine adjustments, or right-click to reset. After clicking a control, use Tab to move, arrow keys to adjust, Space to cycle choices and Home to reset.
+The 520 × 412 editor embeds in X11 hosts (including through XWayland) on Linux and native Cocoa (`NSView`) hosts on macOS. Drag a knob vertically (hold Shift for fine adjustment) or drag a slider, scroll for fine adjustments, or right-click / double-click to reset. Click the S-band curve to cycle bands. After clicking a control, use Tab to move, arrow keys to adjust, Space to cycle choices and Home to reset.
 
 **S Reduction** shows how much gain reduction is applied to the selected S band, before Mix and Make Up. It falls at 30 dB per second so short consonants remain visible. The bar spans 0–24 dB and the numeric readout continues above 24 dB. Bypass clears the meter.
 
