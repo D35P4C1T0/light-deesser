@@ -83,6 +83,21 @@ LIGHT_SIMD_ATTR inline void upsample(const float* in, float* hist, const float* 
 }
 
 template <size_t U, size_t D>
+LIGHT_SIMD_ATTR inline void upsampleHistoryOnly(const float* in, float* hist, int n)
+{
+    constexpr int H = int(2 * U - 1);
+    if (n >= H)
+    {
+        std::memcpy(hist, in + (n - H), size_t(H) * sizeof(float));
+    }
+    else
+    {
+        std::memmove(hist, hist + n, size_t(H - n) * sizeof(float));
+        std::memcpy(hist + (H - n), in, size_t(n) * sizeof(float));
+    }
+}
+
+template <size_t U, size_t D>
 LIGHT_SIMD_ATTR inline void downsample(const float* in, float* histEven, float* histOdd, const float* taps, float* out,
                                        int n)
 {
@@ -112,385 +127,80 @@ LIGHT_SIMD_ATTR inline void downsample(const float* in, float* histEven, float* 
     std::memcpy(histOdd, oddBuf + n, size_t(Ho) * sizeof(float));
 }
 
-LIGHT_SIMD_ATTR inline float maxAbs(const float* p, int count)
-{
-    F vmax = Vec::zero();
-    int t = 0;
-    for (; t + W <= count; t += W)
-        vmax = Vec::max(vmax, Vec::abs(Vec::load(p + t)));
-    float m = Vec::hmax(vmax);
-    for (; t < count; ++t)
-        m = std::max(m, std::abs(p[t]));
-    return m;
-}
-
-LIGHT_SIMD_ATTR inline void computeRawReduction(const Compressor& comp, const float* side, float* rawRed, int count)
-{
-    const float quietLimit = comp.quiet;
-    const float th = comp.threshold.value, k = comp.knee.value, slope = comp.slope;
-    const float tMinusK = th - k, tPlusK = th + k;
-    const float inv4K = k > 0.f ? slope * 0.25f / k : 0.f;
-
-    const F vQuiet = Vec::set1(quietLimit), vOne = Vec::set1(1.f), vM100 = Vec::set1(-100.f);
-    const F vT = Vec::set1(th), vK = Vec::set1(k), vTmK = Vec::set1(tMinusK), vTpK = Vec::set1(tPlusK);
-    const F vSlope = Vec::set1(slope), vInv4K = Vec::set1(inv4K), vZero = Vec::zero();
-    int i = 0;
-    for (; i + W <= count; i += W)
-    {
-        F v = Vec::abs(Vec::load(side + i));
-        auto act = Vec::gt(v, vQuiet);
-        F db = Vec::select(act, Vec::fastDb(Vec::select(act, v, vOne)), vM100);
-        F over = Vec::sub(db, vT);
-        F hard = Vec::mul(over, vSlope);
-        F ok = Vec::add(over, vK);
-        F soft = Vec::mul(Vec::mul(ok, ok), vInv4K);
-        F red = Vec::select(Vec::ge(db, vTpK), hard, soft);
-        red = Vec::select(Vec::gt(db, vTmK), red, vZero);
-        Vec::store(rawRed + i, red);
-    }
-    for (; i < count; ++i)
-    {
-        float v = std::abs(side[i]);
-        float db = v > quietLimit ? simd::fastDbScalar(v) : -100.f;
-        float r = 0.f;
-        if (db > tMinusK)
-        {
-            float over = db - th;
-            if (db >= tPlusK)
-                r = over * slope;
-            else
-            {
-                over += k;
-                r = over * over * inv4K;
-            }
-        }
-        rawRed[i] = r;
-    }
-}
-
-LIGHT_SIMD_ATTR inline void applyGain(const float* aud, const float* smRed, float* out, int count)
-{
-    int i = 0;
-    for (; i + W <= count; i += W)
-        Vec::store(out + i, Vec::mul(Vec::load(aud + i), Vec::gainFromDb(Vec::load(smRed + i))));
-    for (; i < count; ++i)
-        out[i] = aud[i] * simd::gainFromDbScalar(smRed[i]);
-}
-
-LIGHT_SIMD_ATTR inline void compressChannelSteady(Compressor& comp, const float* aud, const float* side, float* out,
-                                                  int ch, int count)
-{
-    float e0 = comp.env[ch][0], e1 = comp.env[ch][1], e2 = comp.env[ch][2];
-    const float rise = comp.rise, fall = comp.fall;
-
-    if (maxAbs(side, count) <= comp.quiet)
-    {
-        if (e0 == 0.f && e1 == 0.f && e2 == 0.f)
-        {
-            if (out != aud)
-                std::memcpy(out, aud, size_t(count) * sizeof(float));
-            return;
-        }
-        alignas(32) float smRed[kBlockSize * 8];
-        float pk = comp.peak;
-        for (int i = 0; i < count; ++i)
-        {
-            e0 *= fall;
-            e1 = e0 + (e1 - e0) * (e0 > e1 ? rise : fall);
-            e2 = e1 + (e2 - e1) * (e1 > e2 ? rise : fall);
-            pk = std::max(pk, e2);
-            smRed[i] = e2;
-        }
-        comp.env[ch][0] = e0;
-        comp.env[ch][1] = e1;
-        comp.env[ch][2] = e2;
-        comp.peak = pk;
-        applyGain(aud, smRed, out, count);
-        return;
-    }
-
-    alignas(32) float rawRed[kBlockSize * 8];
-    alignas(32) float smRed[kBlockSize * 8];
-    computeRawReduction(comp, side, rawRed, count);
-
-    float pk = comp.peak;
-    if (count >= 4)
-    {
-        auto stepScalar = [&](float in, float& st) {
-            st = in + (st - in) * (in > st ? rise : fall);
-            return st;
-        };
-        float o0 = stepScalar(rawRed[0], e0);
-        float o1 = stepScalar(o0, e1);
-        o0 = stepScalar(rawRed[1], e0);
-
-        using V4 = simd::Vec4;
-        typename V4::F ve = V4::set(e0, e1, e2, 0.f);
-        typename V4::F vo = V4::set(o0, o1, e2, 0.f);
-        const typename V4::F vRise = V4::set1(rise), vFall = V4::set1(fall);
-        typename V4::F vPeak = V4::set1(pk);
-
-        for (int i = 2; i < count; ++i)
-        {
-            typename V4::F inV = V4::shiftIn(rawRed[i], vo);
-            typename V4::F c = V4::select(V4::gt(inV, ve), vRise, vFall);
-            ve = V4::fma(V4::sub(ve, inV), c, inV);
-            vo = ve;
-            vPeak = V4::max(vPeak, ve);
-            smRed[i - 2] = V4::lane2(ve);
-        }
-        alignas(16) float st[4], outv[4];
-        V4::store(st, ve);
-        V4::store(outv, vo);
-        e0 = st[0];
-        e1 = st[1];
-        e2 = st[2];
-        pk = std::max(pk, V4::lane2(vPeak));
-        smRed[count - 2] = stepScalar(outv[1], e2);
-        pk = std::max(pk, e2);
-        o1 = stepScalar(outv[0], e1);
-        smRed[count - 1] = stepScalar(o1, e2);
-        pk = std::max(pk, e2);
-    }
-    else
-    {
-        for (int i = 0; i < count; ++i)
-        {
-            float r = rawRed[i];
-            e0 = r + (e0 - r) * (r > e0 ? rise : fall);
-            e1 = e0 + (e1 - e0) * (e0 > e1 ? rise : fall);
-            e2 = e1 + (e2 - e1) * (e1 > e2 ? rise : fall);
-            pk = std::max(pk, e2);
-            smRed[i] = e2;
-        }
-    }
-    comp.env[ch][0] = e0;
-    comp.env[ch][1] = e1;
-    comp.env[ch][2] = e2;
-    comp.peak = pk;
-    applyGain(aud, smRed, out, count);
-}
-
-// Stereo steady compressor: runs L and R 3-stage wavefront envelopes in parallel to hide latency.
-LIGHT_SIMD_ATTR inline void compressStereoSteady(Compressor& comp, const float* const aud[2],
-                                                 const float* const side[2], float* const out[2], int count)
-{
-    bool actL = maxAbs(side[0], count) > comp.quiet;
-    bool actR = maxAbs(side[1], count) > comp.quiet;
-    if (!actL || !actR || count < 4)
-    {
-        compressChannelSteady(comp, aud[0], side[0], out[0], 0, count);
-        compressChannelSteady(comp, aud[1], side[1], out[1], 1, count);
-        return;
-    }
-
-    alignas(32) float rawL[kBlockSize * 8], rawR[kBlockSize * 8];
-    alignas(32) float smL[kBlockSize * 8], smR[kBlockSize * 8];
-    computeRawReduction(comp, side[0], rawL, count);
-    computeRawReduction(comp, side[1], rawR, count);
-
-    const float rise = comp.rise, fall = comp.fall;
-    auto stepScalar = [&](float in, float& st) {
-        st = in + (st - in) * (in > st ? rise : fall);
-        return st;
-    };
-    float eL0 = comp.env[0][0], eL1 = comp.env[0][1], eL2 = comp.env[0][2];
-    float eR0 = comp.env[1][0], eR1 = comp.env[1][1], eR2 = comp.env[1][2];
-
-    float oL0 = stepScalar(rawL[0], eL0), oL1 = stepScalar(oL0, eL1);
-    oL0 = stepScalar(rawL[1], eL0);
-    float oR0 = stepScalar(rawR[0], eR0), oR1 = stepScalar(oR0, eR1);
-    oR0 = stepScalar(rawR[1], eR0);
-
-    float pk = comp.peak;
-#if LIGHT_SIMD_IS_AVX2
-    // Single 256-bit register holds [eL0, eL1, eL2, 0 | eR0, eR1, eR2, 0] for both channels simultaneously.
-    __m256 ve = _mm256_set_ps(0.f, eR2, eR1, eR0, 0.f, eL2, eL1, eL0);
-    __m256 vo = _mm256_set_ps(0.f, eR2, oR1, oR0, 0.f, eL2, oL1, oL0);
-    const __m256 vRise = _mm256_set1_ps(rise), vFall = _mm256_set1_ps(fall);
-    __m256 vPeak = _mm256_set1_ps(pk);
-    for (int i = 2; i < count; ++i)
-    {
-        __m256 inV = simd::Vec8::shiftInStereo(rawL[i], rawR[i], vo);
-        __m256 c = _mm256_blendv_ps(vFall, vRise, _mm256_cmp_ps(inV, ve, _CMP_GT_OQ));
-        ve = _mm256_fmadd_ps(_mm256_sub_ps(ve, inV), c, inV);
-        vo = ve;
-        vPeak = _mm256_max_ps(vPeak, ve);
-        __m128 lo = _mm256_castps256_ps128(ve);
-        __m128 hi = _mm256_extractf128_ps(ve, 1);
-        smL[i - 2] = _mm_cvtss_f32(_mm_movehl_ps(lo, lo));
-        smR[i - 2] = _mm_cvtss_f32(_mm_movehl_ps(hi, hi));
-    }
-    alignas(32) float st[8], outv[8], pkv[8];
-    _mm256_store_ps(st, ve);
-    _mm256_store_ps(outv, vo);
-    _mm256_store_ps(pkv, vPeak);
-    eL0 = st[0];
-    eL1 = st[1];
-    eL2 = st[2];
-    eR0 = st[4];
-    eR1 = st[5];
-    eR2 = st[6];
-    pk = std::max(pk, std::max(pkv[2], pkv[6]));
-    smL[count - 2] = stepScalar(outv[1], eL2);
-    smR[count - 2] = stepScalar(outv[5], eR2);
-    pk = std::max(pk, std::max(eL2, eR2));
-    oL1 = stepScalar(outv[0], eL1);
-    oR1 = stepScalar(outv[4], eR1);
-    smL[count - 1] = stepScalar(oL1, eL2);
-    smR[count - 1] = stepScalar(oR1, eR2);
-    pk = std::max(pk, std::max(eL2, eR2));
-#else
-    using V4 = simd::Vec4;
-    using F4 = typename V4::F;
-    F4 veL = V4::set(eL0, eL1, eL2, 0.f), voL = V4::set(oL0, oL1, eL2, 0.f);
-    F4 veR = V4::set(eR0, eR1, eR2, 0.f), voR = V4::set(oR0, oR1, eR2, 0.f);
-    const F4 vRise = V4::set1(rise), vFall = V4::set1(fall);
-    F4 vPeak = V4::set1(pk);
-    for (int i = 2; i < count; ++i)
-    {
-        F4 inL = V4::shiftIn(rawL[i], voL);
-        F4 inR = V4::shiftIn(rawR[i], voR);
-        F4 cL = V4::select(V4::gt(inL, veL), vRise, vFall);
-        F4 cR = V4::select(V4::gt(inR, veR), vRise, vFall);
-        veL = V4::fma(V4::sub(veL, inL), cL, inL);
-        veR = V4::fma(V4::sub(veR, inR), cR, inR);
-        voL = veL;
-        voR = veR;
-        vPeak = V4::max(vPeak, V4::max(veL, veR));
-        smL[i - 2] = V4::lane2(veL);
-        smR[i - 2] = V4::lane2(veR);
-    }
-    alignas(16) float stL[4], stR[4], outL[4], outR[4];
-    V4::store(stL, veL);
-    V4::store(stR, veR);
-    V4::store(outL, voL);
-    V4::store(outR, voR);
-    eL0 = stL[0];
-    eL1 = stL[1];
-    eL2 = stL[2];
-    eR0 = stR[0];
-    eR1 = stR[1];
-    eR2 = stR[2];
-    pk = std::max(pk, V4::lane2(vPeak));
-    smL[count - 2] = stepScalar(outL[1], eL2);
-    smR[count - 2] = stepScalar(outR[1], eR2);
-    pk = std::max(pk, std::max(eL2, eR2));
-    oL1 = stepScalar(outL[0], eL1);
-    oR1 = stepScalar(outR[0], eR1);
-    smL[count - 1] = stepScalar(oL1, eL2);
-    smR[count - 1] = stepScalar(oR1, eR2);
-    pk = std::max(pk, std::max(eL2, eR2));
-#endif
-
-    comp.env[0][0] = eL0;
-    comp.env[0][1] = eL1;
-    comp.env[0][2] = eL2;
-    comp.env[1][0] = eR0;
-    comp.env[1][1] = eR1;
-    comp.env[1][2] = eR2;
-    comp.peak = pk;
-
-    applyGain(aud[0], smL, out[0], count);
-    applyGain(aud[1], smR, out[1], count);
-}
-
-LIGHT_SIMD_ATTR inline void filterDF2TMono(const BiquadCoeffs& hp, const BiquadCoeffs& lp, float s1[12], float s2[12],
-                                           const float* in, float* out, int n)
+// 4-stage DF2T S-band extractor [HP_L, HP_L, LP_H, LP_H] (exact LR4 bandpass).
+LIGHT_SIMD_ATTR inline void filterSBandMono(const BiquadCoeffs& hp, const BiquadCoeffs& lp, float s1[4], float s2[4],
+                                            const float* in, float* out, int n)
 {
     auto bqScalar = [&](int idx, float x) {
         const auto& c = (idx & 2) ? lp : hp;
         float y = c.b0 * x + s1[idx];
         s1[idx] = c.b1 * x + c.ma1 * y + s2[idx];
-        s2[idx] = c.b0 * x + c.ma2 * y;
+        s2[idx] = c.b2 * x + c.ma2 * y;
         return y;
     };
-    if (n < 16)
+    if (n < 6)
     {
         for (int t = 0; t < n; ++t)
         {
             float x = in[t];
-            for (int j = 0; j < 12; ++j)
+            for (int j = 0; j < 4; ++j)
                 x = bqScalar(j, x);
             out[t] = x;
         }
         return;
     }
-    alignas(16) float pipe[12]{};
-    for (int k = 0; k < 11; ++k)
+    alignas(16) float pipe[4]{};
+    for (int k = 0; k < 3; ++k)
     {
         for (int j = k; j >= 1; --j)
             pipe[j] = bqScalar(j, pipe[j - 1]);
         pipe[0] = bqScalar(0, in[k]);
     }
-
     using V4 = simd::Vec4;
     using F4 = typename V4::F;
     F4 b0 = V4::set(hp.b0, hp.b0, lp.b0, lp.b0);
     F4 b1 = V4::set(hp.b1, hp.b1, lp.b1, lp.b1);
+    F4 b2 = V4::set(hp.b2, hp.b2, lp.b2, lp.b2);
     F4 ma1 = V4::set(hp.ma1, hp.ma1, lp.ma1, lp.ma1);
     F4 ma2 = V4::set(hp.ma2, hp.ma2, lp.ma2, lp.ma2);
-
-    F4 z1_0 = V4::load(s1), z1_1 = V4::load(s1 + 4), z1_2 = V4::load(s1 + 8);
-    F4 z2_0 = V4::load(s2), z2_1 = V4::load(s2 + 4), z2_2 = V4::load(s2 + 8);
-    F4 o0 = V4::load(pipe), o1 = V4::load(pipe + 4), o2 = V4::load(pipe + 8);
-
-    for (int t = 11; t < n; ++t)
+    F4 z1 = V4::load(s1), z2 = V4::load(s2), o = V4::load(pipe);
+    for (int t = 3; t < n; ++t)
     {
-        F4 x0 = V4::shiftIn(in[t], o0);
-        F4 x1 = V4::shiftFrom(o0, o1);
-        F4 x2 = V4::shiftFrom(o1, o2);
-        F4 y0 = V4::fma(b0, x0, z1_0);
-        z1_0 = V4::fma(ma1, y0, V4::fma(b1, x0, z2_0));
-        z2_0 = V4::fma(ma2, y0, V4::mul(b0, x0));
-        F4 y1 = V4::fma(b0, x1, z1_1);
-        z1_1 = V4::fma(ma1, y1, V4::fma(b1, x1, z2_1));
-        z2_1 = V4::fma(ma2, y1, V4::mul(b0, x1));
-        F4 y2 = V4::fma(b0, x2, z1_2);
-        z1_2 = V4::fma(ma1, y2, V4::fma(b1, x2, z2_2));
-        z2_2 = V4::fma(ma2, y2, V4::mul(b0, x2));
-        o0 = y0;
-        o1 = y1;
-        o2 = y2;
-        out[t - 11] = V4::lane3(o2);
+        F4 x = V4::shiftIn(in[t], o);
+        F4 y = V4::fma(b0, x, z1);
+        z1 = V4::fma(ma1, y, V4::fma(b1, x, z2));
+        z2 = V4::fma(ma2, y, V4::mul(b2, x));
+        o = y;
+        out[t - 3] = V4::lane3(o);
     }
-
-    V4::store(s1, z1_0);
-    V4::store(s1 + 4, z1_1);
-    V4::store(s1 + 8, z1_2);
-    V4::store(s2, z2_0);
-    V4::store(s2 + 4, z2_1);
-    V4::store(s2 + 8, z2_2);
-    V4::store(pipe, o0);
-    V4::store(pipe + 4, o1);
-    V4::store(pipe + 8, o2);
-
-    for (int k = 1; k <= 11; ++k)
+    V4::store(s1, z1);
+    V4::store(s2, z2);
+    V4::store(pipe, o);
+    for (int k = 1; k <= 3; ++k)
     {
-        out[n - 12 + k] = bqScalar(11, pipe[10]);
-        for (int j = 10; j >= k; --j)
+        out[n - 4 + k] = bqScalar(3, pipe[2]);
+        for (int j = 2; j >= k; --j)
             pipe[j] = bqScalar(j, pipe[j - 1]);
     }
 }
 
-LIGHT_SIMD_ATTR inline void filterDF2TStereo(const BiquadCoeffs& hp, const BiquadCoeffs& lp, float s1[2][12],
-                                             float s2[2][12], const float* inL, const float* inR, float* outL,
-                                             float* outR, int n)
+LIGHT_SIMD_ATTR inline void filterSBandStereo(const BiquadCoeffs& hp, const BiquadCoeffs& lp, float s1[2][4],
+                                              float s2[2][4], const float* inL, const float* inR, float* outL,
+                                              float* outR, int n)
 {
-#if LIGHT_SIMD_IS_AVX2
     auto bqScalar = [&](int c, int idx, float x) {
         const auto& co = (idx & 2) ? lp : hp;
         float y = co.b0 * x + s1[c][idx];
         s1[c][idx] = co.b1 * x + co.ma1 * y + s2[c][idx];
-        s2[c][idx] = co.b0 * x + co.ma2 * y;
+        s2[c][idx] = co.b2 * x + co.ma2 * y;
         return y;
     };
-    if (n < 16)
+    if (n < 6)
     {
         for (int t = 0; t < n; ++t)
         {
             float xL = inL[t], xR = inR[t];
-            for (int j = 0; j < 12; ++j)
+            for (int j = 0; j < 4; ++j)
             {
                 xL = bqScalar(0, j, xL);
                 xR = bqScalar(1, j, xR);
@@ -500,8 +210,8 @@ LIGHT_SIMD_ATTR inline void filterDF2TStereo(const BiquadCoeffs& hp, const Biqua
         }
         return;
     }
-    alignas(16) float pipeL[12]{}, pipeR[12]{};
-    for (int k = 0; k < 11; ++k)
+    alignas(16) float pipeL[4]{}, pipeR[4]{};
+    for (int k = 0; k < 3; ++k)
     {
         for (int j = k; j >= 1; --j)
         {
@@ -511,11 +221,7 @@ LIGHT_SIMD_ATTR inline void filterDF2TStereo(const BiquadCoeffs& hp, const Biqua
         pipeL[0] = bqScalar(0, 0, inL[k]);
         pipeR[0] = bqScalar(1, 0, inR[k]);
     }
-
-    __m256 b0 = _mm256_set_ps(lp.b0, lp.b0, hp.b0, hp.b0, lp.b0, lp.b0, hp.b0, hp.b0);
-    __m256 b1 = _mm256_set_ps(lp.b1, lp.b1, hp.b1, hp.b1, lp.b1, lp.b1, hp.b1, hp.b1);
-    __m256 ma1 = _mm256_set_ps(lp.ma1, lp.ma1, hp.ma1, hp.ma1, lp.ma1, lp.ma1, hp.ma1, hp.ma1);
-    __m256 ma2 = _mm256_set_ps(lp.ma2, lp.ma2, hp.ma2, hp.ma2, lp.ma2, lp.ma2, hp.ma2, hp.ma2);
+#if LIGHT_SIMD_IS_AVX2
     auto pack = [](const float* lo, const float* hi) LIGHT_SIMD_ATTR {
         return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(lo)), _mm_loadu_ps(hi), 1);
     };
@@ -523,113 +229,375 @@ LIGHT_SIMD_ATTR inline void filterDF2TStereo(const BiquadCoeffs& hp, const Biqua
         _mm_storeu_ps(lo, _mm256_castps256_ps128(v));
         _mm_storeu_ps(hi, _mm256_extractf128_ps(v, 1));
     };
-    __m256 z1_0 = pack(s1[0], s1[1]), z1_1 = pack(s1[0] + 4, s1[1] + 4), z1_2 = pack(s1[0] + 8, s1[1] + 8);
-    __m256 z2_0 = pack(s2[0], s2[1]), z2_1 = pack(s2[0] + 4, s2[1] + 4), z2_2 = pack(s2[0] + 8, s2[1] + 8);
-    __m256 o0 = pack(pipeL, pipeR), o1 = pack(pipeL + 4, pipeR + 4), o2 = pack(pipeL + 8, pipeR + 8);
-    for (int t = 11; t < n; ++t)
+    __m256 b0 = _mm256_set_ps(lp.b0, lp.b0, hp.b0, hp.b0, lp.b0, lp.b0, hp.b0, hp.b0);
+    __m256 b1 = _mm256_set_ps(lp.b1, lp.b1, hp.b1, hp.b1, lp.b1, lp.b1, hp.b1, hp.b1);
+    __m256 b2 = _mm256_set_ps(lp.b2, lp.b2, hp.b2, hp.b2, lp.b2, lp.b2, hp.b2, hp.b2);
+    __m256 ma1 = _mm256_set_ps(lp.ma1, lp.ma1, hp.ma1, hp.ma1, lp.ma1, lp.ma1, hp.ma1, hp.ma1);
+    __m256 ma2 = _mm256_set_ps(lp.ma2, lp.ma2, hp.ma2, hp.ma2, lp.ma2, lp.ma2, hp.ma2, hp.ma2);
+    __m256 z1 = pack(s1[0], s1[1]), z2 = pack(s2[0], s2[1]), o = pack(pipeL, pipeR);
+    for (int t = 3; t < n; ++t)
     {
-        __m256 x0 = simd::Vec8::shiftInStereo(inL[t], inR[t], o0);
-        __m256 x1 = simd::Vec8::shiftFromStereo(o0, o1);
-        __m256 x2 = simd::Vec8::shiftFromStereo(o1, o2);
-        __m256 y0 = _mm256_fmadd_ps(b0, x0, z1_0);
-        z1_0 = _mm256_fmadd_ps(ma1, y0, _mm256_fmadd_ps(b1, x0, z2_0));
-        z2_0 = _mm256_fmadd_ps(ma2, y0, _mm256_mul_ps(b0, x0));
-        __m256 y1 = _mm256_fmadd_ps(b0, x1, z1_1);
-        z1_1 = _mm256_fmadd_ps(ma1, y1, _mm256_fmadd_ps(b1, x1, z2_1));
-        z2_1 = _mm256_fmadd_ps(ma2, y1, _mm256_mul_ps(b0, x1));
-        __m256 y2 = _mm256_fmadd_ps(b0, x2, z1_2);
-        z1_2 = _mm256_fmadd_ps(ma1, y2, _mm256_fmadd_ps(b1, x2, z2_2));
-        z2_2 = _mm256_fmadd_ps(ma2, y2, _mm256_mul_ps(b0, x2));
-        o0 = y0;
-        o1 = y1;
-        o2 = y2;
-        __m128 lo = _mm256_castps256_ps128(o2);
-        __m128 hi = _mm256_extractf128_ps(o2, 1);
-        outL[t - 11] = _mm_cvtss_f32(_mm_shuffle_ps(lo, lo, 3));
-        outR[t - 11] = _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, 3));
+        __m256 x = simd::Vec8::shiftInStereo(inL[t], inR[t], o);
+        __m256 y = _mm256_fmadd_ps(b0, x, z1);
+        z1 = _mm256_fmadd_ps(ma1, y, _mm256_fmadd_ps(b1, x, z2));
+        z2 = _mm256_fmadd_ps(ma2, y, _mm256_mul_ps(b2, x));
+        o = y;
+        __m128 lo = _mm256_castps256_ps128(o);
+        __m128 hi = _mm256_extractf128_ps(o, 1);
+        outL[t - 3] = _mm_cvtss_f32(_mm_shuffle_ps(lo, lo, 3));
+        outR[t - 3] = _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, 3));
     }
-    unpack(z1_0, s1[0], s1[1]);
-    unpack(z1_1, s1[0] + 4, s1[1] + 4);
-    unpack(z1_2, s1[0] + 8, s1[1] + 8);
-    unpack(z2_0, s2[0], s2[1]);
-    unpack(z2_1, s2[0] + 4, s2[1] + 4);
-    unpack(z2_2, s2[0] + 8, s2[1] + 8);
-    unpack(o0, pipeL, pipeR);
-    unpack(o1, pipeL + 4, pipeR + 4);
-    unpack(o2, pipeL + 8, pipeR + 8);
-
-    for (int k = 1; k <= 11; ++k)
+    unpack(z1, s1[0], s1[1]);
+    unpack(z2, s2[0], s2[1]);
+    unpack(o, pipeL, pipeR);
+#else
+    using V4 = simd::Vec4;
+    using F4 = typename V4::F;
+    F4 b0 = V4::set(hp.b0, hp.b0, lp.b0, lp.b0);
+    F4 b1 = V4::set(hp.b1, hp.b1, lp.b1, lp.b1);
+    F4 b2 = V4::set(hp.b2, hp.b2, lp.b2, lp.b2);
+    F4 ma1 = V4::set(hp.ma1, hp.ma1, lp.ma1, lp.ma1);
+    F4 ma2 = V4::set(hp.ma2, hp.ma2, lp.ma2, lp.ma2);
+    F4 z1L = V4::load(s1[0]), z2L = V4::load(s2[0]), oL = V4::load(pipeL);
+    F4 z1R = V4::load(s1[1]), z2R = V4::load(s2[1]), oR = V4::load(pipeR);
+    for (int t = 3; t < n; ++t)
     {
-        outL[n - 12 + k] = bqScalar(0, 11, pipeL[10]);
-        outR[n - 12 + k] = bqScalar(1, 11, pipeR[10]);
-        for (int j = 10; j >= k; --j)
+        F4 xL = V4::shiftIn(inL[t], oL);
+        F4 xR = V4::shiftIn(inR[t], oR);
+        F4 yL = V4::fma(b0, xL, z1L);
+        z1L = V4::fma(ma1, yL, V4::fma(b1, xL, z2L));
+        z2L = V4::fma(ma2, yL, V4::mul(b2, xL));
+        F4 yR = V4::fma(b0, xR, z1R);
+        z1R = V4::fma(ma1, yR, V4::fma(b1, xR, z2R));
+        z2R = V4::fma(ma2, yR, V4::mul(b2, xR));
+        oL = yL;
+        oR = yR;
+        outL[t - 3] = V4::lane3(oL);
+        outR[t - 3] = V4::lane3(oR);
+    }
+    V4::store(s1[0], z1L);
+    V4::store(s2[0], z2L);
+    V4::store(pipeL, oL);
+    V4::store(s1[1], z1R);
+    V4::store(s2[1], z2R);
+    V4::store(pipeR, oR);
+#endif
+    for (int k = 1; k <= 3; ++k)
+    {
+        outL[n - 4 + k] = bqScalar(0, 3, pipeL[2]);
+        outR[n - 4 + k] = bqScalar(1, 3, pipeR[2]);
+        for (int j = 2; j >= k; --j)
         {
             pipeL[j] = bqScalar(0, j, pipeL[j - 1]);
             pipeR[j] = bqScalar(1, j, pipeR[j - 1]);
         }
     }
-#else
-    // Keep live vector registers <= 13 on 128-bit NEON/SSE2 so nothing spills to stack.
-    filterDF2TMono(hp, lp, s1[0], s2[0], inL, outL, n);
-    filterDF2TMono(hp, lp, s1[1], s2[1], inR, outR, n);
-#endif
 }
 
-LIGHT_SIMD_ATTR inline void mixSteady(const float* proc, const float* clean, const float* det, float* out, int n,
-                                      float wP, float wC, float wD)
+// 2-stage phase-alignment allpass [AP_L, AP_H] (exact magnitude 1.000000, matches LR4 S-band phase).
+LIGHT_SIMD_ATTR inline void filterAllpass(const BiquadCoeffs& apL, const BiquadCoeffs& apH, float s1[2], float s2[2],
+                                          const float* in, float* out, int n)
 {
-    if (wP == 1.f && wC == 0.f && wD == 0.f)
+    float z10 = s1[0], z20 = s2[0], z11 = s1[1], z21 = s2[1];
+    const float b00 = apL.b0, b10 = apL.b1, b20 = apL.b2, ma10 = apL.ma1, ma20 = apL.ma2;
+    const float b01 = apH.b0, b11 = apH.b1, b21 = apH.b2, ma11 = apH.ma1, ma21 = apH.ma2;
+    for (int t = 0; t < n; ++t)
     {
-        if (out != proc)
-            std::memcpy(out, proc, size_t(n) * sizeof(float));
+        float x = in[t];
+        float y0 = b00 * x + z10;
+        z10 = b10 * x + ma10 * y0 + z20;
+        z20 = b20 * x + ma20 * y0;
+        float y1 = b01 * y0 + z11;
+        z11 = b11 * y0 + ma11 * y1 + z21;
+        z21 = b21 * y0 + ma21 * y1;
+        out[t] = y1;
+    }
+    s1[0] = z10;
+    s2[0] = z20;
+    s1[1] = z11;
+    s2[1] = z21;
+}
+
+// Stereo-linked lookahead RMS + Hold + 2-stage boxcar (triangular) gain smoother.
+// Produces gainDelta[t] = gain[t] - 1.0f (<= 0.f) and returns true if any sample is non-zero.
+LIGHT_SIMD_ATTR inline bool detectGainDelta(Compressor& comp, const float* const sBand[2], int channels,
+                                            float* gainDelta, int n)
+{
+    alignas(32) float energy[kBlockSize];
+    alignas(32) float rawRed[kBlockSize];
+    alignas(32) float smRed[kBlockSize];
+
+    // 1. Stereo-linked instantaneous squared energy: max(sL^2, sR^2).
+    if (channels == 1)
+    {
+        int i = 0;
+        for (; i + W <= n; i += W)
+        {
+            F s = Vec::load(sBand[0] + i);
+            Vec::store(energy + i, Vec::mul(s, s));
+        }
+        for (; i < n; ++i)
+            energy[i] = sBand[0][i] * sBand[0][i];
+    }
+    else
+    {
+        int i = 0;
+        for (; i + W <= n; i += W)
+        {
+            F sL = Vec::load(sBand[0] + i), sR = Vec::load(sBand[1] + i);
+            Vec::store(energy + i, Vec::max(Vec::mul(sL, sL), Vec::mul(sR, sR)));
+        }
+        for (; i < n; ++i)
+            energy[i] = std::max(sBand[0][i] * sBand[0][i], sBand[1][i] * sBand[1][i]);
+    }
+
+    // 2. Fast-rise (0.4 ms) / smooth-fall (2.5 ms) RMS energy (instant onset catch, zero cycle ripple).
+    float rms = comp.rmsSq;
+    const float rmsAtt = comp.rmsAtt, rmsRel = comp.rmsRel;
+    float maxRms = 0.f;
+    for (int t = 0; t < n; ++t)
+    {
+        float e = energy[t];
+        rms = e + (rms - e) * (e > rms ? rmsAtt : rmsRel);
+        energy[t] = rms;
+        maxRms = std::max(maxRms, rms);
+    }
+    comp.rmsSq = rms;
+
+    // 3. Soft-knee gain computer -> rawRed[0..n-1] (in dB).
+    const bool ramping = comp.ramping();
+    const float quietSq = ramping ? 1.e-12f : comp.quietSq;
+    if (!ramping && maxRms <= quietSq)
+    {
+        if (comp.env == 0.f && comp.boxSum1 == 0.0 && comp.boxSum2 == 0.0)
+        {
+            std::memset(gainDelta, 0, size_t(n) * sizeof(float));
+            return false;
+        }
+        std::memset(rawRed, 0, size_t(n) * sizeof(float));
+    }
+    else if (!ramping)
+    {
+        const float th = comp.threshold.value, k = comp.knee.value, slope = comp.slope;
+        const float tMinusK = th - k, tPlusK = th + k;
+        const float inv4K = k > 0.f ? slope * 0.25f / k : 0.f;
+        const F vQuiet = Vec::set1(quietSq), vOne = Vec::set1(1.f), vHalf = Vec::set1(0.5f), vTwo = Vec::set1(2.f);
+        const F vM120 = Vec::set1(-120.f), vT = Vec::set1(th), vK = Vec::set1(k);
+        const F vTmK = Vec::set1(tMinusK), vTpK = Vec::set1(tPlusK);
+        const F vSlope = Vec::set1(slope), vInv4K = Vec::set1(inv4K), vZero = Vec::zero();
+        int i = 0;
+        for (; i + W <= n; i += W)
+        {
+            F e = Vec::load(energy + i);
+            auto act = Vec::gt(e, vQuiet);
+            // 10 * log10(2 * rmsSq) = 0.5 * fastDb(2 * rmsSq); calibrated so full-scale sine reads 0 dBFS.
+            F db = Vec::select(act, Vec::mul(vHalf, Vec::fastDb(Vec::select(act, Vec::mul(e, vTwo), vOne))), vM120);
+            F over = Vec::sub(db, vT);
+            F hard = Vec::mul(over, vSlope);
+            F ok = Vec::add(over, vK);
+            F soft = Vec::mul(Vec::mul(ok, ok), vInv4K);
+            F red = Vec::select(Vec::ge(db, vTpK), hard, soft);
+            red = Vec::select(Vec::gt(db, vTmK), red, vZero);
+            Vec::store(rawRed + i, red);
+        }
+        for (; i < n; ++i)
+        {
+            float e = energy[i];
+            float db = e > quietSq ? 0.5f * simd::fastDbScalar(2.f * e) : -120.f;
+            float r = 0.f;
+            if (db > tMinusK)
+            {
+                float over = db - th;
+                r = db >= tPlusK ? over * slope : (over + k) * (over + k) * inv4K;
+            }
+            rawRed[i] = r;
+        }
+    }
+    else
+    {
+        for (int t = 0; t < n; ++t)
+        {
+            if (comp.ratio.left)
+            {
+                comp.ratio.next(true);
+                comp.update();
+            }
+            float th = comp.threshold.next(), k = comp.knee.next();
+            float inv4K = k > 0.f ? comp.slope * 0.25f / k : 0.f;
+            float e = energy[t];
+            float db = e > quietSq ? 0.5f * simd::fastDbScalar(2.f * e) : -120.f;
+            float r = 0.f;
+            if (db > th - k)
+            {
+                float over = db - th;
+                r = db >= th + k ? over * comp.slope : (over + k) * (over + k) * inv4K;
+            }
+            rawRed[t] = r;
+        }
+    }
+
+    // 4. Fast attack (0.8 ms) + Hold (8 ms, prevents fricative chatter) + Smooth release (35 ms)
+    //    followed by 2-stage boxcar (triangular) gain smoother aligned with the 3.0 ms lookahead.
+    float env = comp.env;
+    int hold = comp.holdLeft;
+    const int holdSamples = comp.holdSamples;
+    const float att = comp.attCoeff, rel = comp.relCoeff;
+    const int M = comp.boxLen;
+    const double invM = 1.0 / double(M);
+    double s1 = comp.boxSum1, s2 = comp.boxSum2;
+    int bi = comp.boxPos;
+    float* b1 = comp.box1;
+    float* b2 = comp.box2;
+    float pk = comp.peak;
+    float maxSm = 0.f;
+
+    for (int t = 0; t < n; ++t)
+    {
+        float r = rawRed[t];
+        if (r >= env)
+        {
+            env = r + (env - r) * att;
+            hold = holdSamples;
+        }
+        else if (hold > 0)
+        {
+            --hold;
+        }
+        else
+        {
+            env = r + (env - r) * rel;
+        }
+        s1 += double(env) - double(b1[bi]);
+        b1[bi] = env;
+        float v1 = float(std::max(0.0, s1 * invM));
+        s2 += double(v1) - double(b2[bi]);
+        b2[bi] = v1;
+        if (++bi == M)
+            bi = 0;
+        float sm = float(std::max(0.0, s2 * invM));
+        smRed[t] = sm;
+        pk = std::max(pk, sm);
+        maxSm = std::max(maxSm, sm);
+    }
+    comp.env = env;
+    comp.holdLeft = hold;
+    comp.boxSum1 = s1;
+    comp.boxSum2 = s2;
+    comp.boxPos = bi;
+    comp.peak = pk;
+
+    if (maxSm == 0.f)
+    {
+        std::memset(gainDelta, 0, size_t(n) * sizeof(float));
+        return false;
+    }
+
+    // 5. Convert smoothed reduction dB -> gainDelta = 10^(-smRed/20) - 1.0f.
+    const F vOne = Vec::set1(1.f);
+    int i = 0;
+    for (; i + W <= n; i += W)
+        Vec::store(gainDelta + i, Vec::sub(Vec::gainFromDb(Vec::load(smRed + i)), vOne));
+    for (; i < n; ++i)
+        gainDelta[i] = simd::gainFromDbScalar(smRed[i]) - 1.f;
+    return true;
+}
+
+template <int Os>
+LIGHT_SIMD_ATTR inline void interpGainAndMul(float* sOs, const float* gBase, float prevG, int n)
+{
+    constexpr float invOs = 1.f / float(Os);
+    float prev = prevG;
+    for (int t = 0; t < n; ++t)
+    {
+        float cur = gBase[t];
+        float step = (cur - prev) * invOs;
+        float g = prev;
+        float* dst = sOs + t * Os;
+        for (int k = 0; k < Os; ++k)
+        {
+            g += step;
+            dst[k] *= g;
+        }
+        prev = cur;
+    }
+}
+
+LIGHT_SIMD_ATTR inline void mixSplitSteady(const float* clean, const float* delta, const float* det, float* out, int n,
+                                           float wC, float wDelta, float wDet)
+{
+    if (wC == 1.f && wDelta == 1.f && wDet == 0.f)
+    {
+        int i = 0;
+        for (; i + W <= n; i += W)
+            Vec::store(out + i, Vec::add(Vec::load(clean + i), Vec::load(delta + i)));
+        for (; i < n; ++i)
+            out[i] = clean[i] + delta[i];
+        return;
+    }
+    if (wC == 1.f && wDelta == 0.f && wDet == 0.f)
+    {
+        if (out != clean)
+            std::memcpy(out, clean, size_t(n) * sizeof(float));
         return;
     }
     int i = 0;
-    F vp = Vec::set1(wP), vc = Vec::set1(wC), vd = Vec::set1(wD);
-    if (wD == 0.f)
+    F vc = Vec::set1(wC), vd = Vec::set1(wDelta), vf = Vec::set1(wDet);
+    if (wDet == 0.f)
     {
         for (; i + W <= n; i += W)
-            Vec::store(out + i, Vec::fma(Vec::load(proc + i), vp, Vec::mul(Vec::load(clean + i), vc)));
+            Vec::store(out + i, Vec::fma(Vec::load(delta + i), vd, Vec::mul(Vec::load(clean + i), vc)));
         for (; i < n; ++i)
-            out[i] = proc[i] * wP + clean[i] * wC;
+            out[i] = clean[i] * wC + delta[i] * wDelta;
     }
     else
     {
         for (; i + W <= n; i += W)
         {
-            F v = Vec::fma(Vec::load(proc + i), vp, Vec::mul(Vec::load(clean + i), vc));
-            Vec::store(out + i, Vec::fma(Vec::load(det + i), vd, v));
+            F v = Vec::fma(Vec::load(delta + i), vd, Vec::mul(Vec::load(clean + i), vc));
+            Vec::store(out + i, Vec::fma(Vec::load(det + i), vf, v));
         }
         for (; i < n; ++i)
-            out[i] = proc[i] * wP + clean[i] * wC + det[i] * wD;
+            out[i] = clean[i] * wC + delta[i] * wDelta + det[i] * wDet;
     }
 }
 
 template <int Q, int C, class DspT>
 LIGHT_SIMD_ATTR inline void renderBlock(DspT& dsp, float** in, float** out, int offset, int n)
 {
-    constexpr int delay[] = {70, 21, 9, 5};
+    constexpr int osAlignDelay[] = {70, 21, 9, 5};
+    constexpr int upGainDelay[] = {0, 29, 35, 38};
     constexpr int B = kBlockSize;
+    const int la = dsp.lookahead;
+    const int totLat = kOsDelay + la;
 
     const float* inPtr[2] = {in[0] + offset, C == 2 ? in[1] + offset : nullptr};
     float* outPtr[2] = {out[0] + offset, C == 2 ? out[1] + offset : nullptr};
 
-    alignas(32) float cleanBuf[C][B];
-    alignas(32) float sideBuf[C][B];
-    alignas(32) float procBuf[C][B];
-    alignas(32) float procDelayed[C][B];
-    alignas(32) float detDelayed[C][B];
+    alignas(32) float cleanAp[C][B];
+    alignas(32) float sBand[C][B];
+    alignas(32) float sBandLa[C][B];
+    alignas(32) float deltaBuf[C][B];
+    alignas(32) float deltaAligned[C][B];
+    alignas(32) float cleanTotal[C][B];
+    alignas(32) float detTotal[C][B];
+    alignas(32) float gainDelta[B];
+    alignas(32) float gainAligned[B];
 
-    for (int c = 0; c < C; ++c)
-        dsp.dryDelay.process(inPtr[c], cleanBuf[c], c, n, 70);
-
+    // 1. 6-biquad exact phase-coherent LR4 crossover -> sBand & cleanAp (0.000 dB flat sum).
     if (!dsp.low.left && !dsp.high.left)
     {
         dsp.syncToBiquad();
         if constexpr (C == 1)
-            filterDF2TMono(dsp.bqHp, dsp.bqLp, dsp.bqS1[0], dsp.bqS2[0], inPtr[0], sideBuf[0], n);
+        {
+            filterSBandMono(dsp.bqHp, dsp.bqLp, dsp.bqS1[0], dsp.bqS2[0], inPtr[0], sBand[0], n);
+            filterAllpass(dsp.bqApL, dsp.bqApH, dsp.apS1[0], dsp.apS2[0], inPtr[0], cleanAp[0], n);
+        }
         else
-            filterDF2TStereo(dsp.bqHp, dsp.bqLp, dsp.bqS1, dsp.bqS2, inPtr[0], inPtr[1], sideBuf[0], sideBuf[1], n);
+        {
+            filterSBandStereo(dsp.bqHp, dsp.bqLp, dsp.bqS1, dsp.bqS2, inPtr[0], inPtr[1], sBand[0], sBand[1], n);
+            filterAllpass(dsp.bqApL, dsp.bqApH, dsp.apS1[0], dsp.apS2[0], inPtr[0], cleanAp[0], n);
+            filterAllpass(dsp.bqApL, dsp.bqApH, dsp.apS1[1], dsp.apS2[1], inPtr[1], cleanAp[1], n);
+        }
     }
     else
     {
@@ -640,160 +608,186 @@ LIGHT_SIMD_ATTR inline void renderBlock(DspT& dsp, float** in, float** out, int 
                 dsp.hp.tune(dsp.low.next(), dsp.rate);
             if (dsp.high.left)
                 dsp.lp.tune(dsp.high.next(), dsp.rate);
-            Pair side{inPtr[0][t], C == 2 ? inPtr[1][t] : 0.f};
-            for (auto& f : dsp.filters)
-            {
-                side = f[0].tick(side, dsp.hp, true);
-                side = f[1].tick(side, dsp.hp, true);
-                side = f[2].tick(side, dsp.lp, false);
-                side = f[3].tick(side, dsp.lp, false);
-            }
-            sideBuf[0][t] = side[0];
+            Pair x{inPtr[0][t], C == 2 ? inPtr[1][t] : 0.f};
+            Pair sb = dsp.svfSBand[0].tick(x, dsp.hp, Filter::Mode::HP);
+            sb = dsp.svfSBand[1].tick(sb, dsp.hp, Filter::Mode::HP);
+            sb = dsp.svfSBand[2].tick(sb, dsp.lp, Filter::Mode::LP);
+            sb = dsp.svfSBand[3].tick(sb, dsp.lp, Filter::Mode::LP);
+            Pair ap = dsp.svfAllpass[0].tick(x, dsp.hp, Filter::Mode::AP);
+            ap = dsp.svfAllpass[1].tick(ap, dsp.lp, Filter::Mode::AP);
+            sBand[0][t] = sb[0];
+            cleanAp[0][t] = ap[0];
             if constexpr (C == 2)
-                sideBuf[1][t] = side[1];
+            {
+                sBand[1][t] = sb[1];
+                cleanAp[1][t] = ap[1];
+            }
         }
     }
 
-    auto runComp = [&](const float* const aud[2], const float* const sid[2], float* const dst[2], int m) LIGHT_SIMD_ATTR {
-        if (!dsp.comp.ramping())
+    // 2. Stereo-linked lookahead RMS + hold + triangular-smooth detector (at 1x base rate).
+    const float* sbPtrs[2] = {sBand[0], C == 2 ? sBand[1] : nullptr};
+    bool gainActive = detectGainDelta(dsp.comp, sbPtrs, C, gainDelta, n);
+
+    // 3. Delay cleanAp & detector by full latency (la + 70), and delay sBand by lookahead (la).
+    for (int c = 0; c < C; ++c)
+    {
+        dsp.cleanDelay.process(cleanAp[c], cleanTotal[c], c, n, totLat);
+        dsp.detectorDelay.process(sBand[c], detTotal[c], c, n, totLat);
+        dsp.sBandLaDelay.process(sBand[c], sBandLa[c], c, n, la);
+    }
+
+    // 4. Compute split-band attenuation delta = sBand_la * (gain - 1), optionally oversampled.
+    if constexpr (Q == 0)
+    {
+        if (!gainActive)
         {
-            if constexpr (C == 1)
-                compressChannelSteady(dsp.comp, aud[0], sid[0], dst[0], 0, m);
-            else
-                compressStereoSteady(dsp.comp, aud, sid, dst, m);
+            for (int c = 0; c < C; ++c)
+                std::memset(deltaBuf[c], 0, size_t(n) * sizeof(float));
         }
         else
         {
-            dsp.comp.processRamping(aud, sid, dst, C, m);
-        }
-    };
-
-    if constexpr (Q == 0)
-    {
-        const float* aud[2] = {inPtr[0], C == 2 ? inPtr[1] : nullptr};
-        const float* sid[2] = {sideBuf[0], C == 2 ? sideBuf[1] : nullptr};
-        float* dst[2] = {procBuf[0], C == 2 ? procBuf[1] : nullptr};
-        runComp(aud, sid, dst, n);
-    }
-    else if constexpr (Q == 1)
-    {
-        alignas(32) float a1[C][B * 2], s1[C][B * 2];
-        for (int c = 0; c < C; ++c)
-        {
-            upsample<std::size(up0), std::size(down0)>(inPtr[c], dsp.first.audUp[c], up0x2.data(), a1[c], n);
-            upsample<std::size(up0), std::size(down0)>(sideBuf[c], dsp.first.sideUp[c], up0x2.data(), s1[c], n);
-        }
-        const float* aud[2] = {a1[0], C == 2 ? a1[1] : nullptr};
-        const float* sid[2] = {s1[0], C == 2 ? s1[1] : nullptr};
-        float* dst[2] = {a1[0], C == 2 ? a1[1] : nullptr};
-        runComp(aud, sid, dst, n * 2);
-        for (int c = 0; c < C; ++c)
-            downsample<std::size(up0), std::size(down0)>(a1[c], dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
-                                                         procBuf[c], n);
-    }
-    else if constexpr (Q == 2)
-    {
-        alignas(32) float a1[C][B * 2], s1[C][B * 2];
-        alignas(32) float a2[C][B * 4], s2[C][B * 4];
-        for (int c = 0; c < C; ++c)
-        {
-            upsample<std::size(up0), std::size(down0)>(inPtr[c], dsp.first.audUp[c], up0x2.data(), a1[c], n);
-            upsample<std::size(up0), std::size(down0)>(sideBuf[c], dsp.first.sideUp[c], up0x2.data(), s1[c], n);
-            upsample<std::size(up1), std::size(down1)>(a1[c], dsp.second.audUp[c], up1x2.data(), a2[c], n * 2);
-            upsample<std::size(up1), std::size(down1)>(s1[c], dsp.second.sideUp[c], up1x2.data(), s2[c], n * 2);
-        }
-        const float* aud[2] = {a2[0], C == 2 ? a2[1] : nullptr};
-        const float* sid[2] = {s2[0], C == 2 ? s2[1] : nullptr};
-        float* dst[2] = {a2[0], C == 2 ? a2[1] : nullptr};
-        runComp(aud, sid, dst, n * 4);
-        for (int c = 0; c < C; ++c)
-        {
-            downsample<std::size(up1), std::size(down1)>(a2[c], dsp.second.evenDn[c], dsp.second.oddDn[c], down1,
-                                                         a1[c], n * 2);
-            downsample<std::size(up0), std::size(down0)>(a1[c], dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
-                                                         procBuf[c], n);
-            float prev = dsp.previous[c], ap = dsp.allpass[c];
-            for (int t = 0; t < n; ++t)
+            for (int c = 0; c < C; ++c)
             {
-                float y = procBuf[c][t];
-                ap = prev + (y - ap) * -0.2f;
-                prev = y;
-                procBuf[c][t] = ap;
+                int i = 0;
+                for (; i + W <= n; i += W)
+                    Vec::store(deltaBuf[c] + i, Vec::mul(Vec::load(sBandLa[c] + i), Vec::load(gainDelta + i)));
+                for (; i < n; ++i)
+                    deltaBuf[c][i] = sBandLa[c][i] * gainDelta[i];
             }
-            dsp.previous[c] = prev;
-            dsp.allpass[c] = ap;
         }
     }
     else
     {
-        alignas(32) float a1[C][B * 2], s1[C][B * 2];
-        alignas(32) float a2[C][B * 4], s2[C][B * 4];
-        alignas(32) float a3[C][B * 8], s3[C][B * 8];
-        for (int c = 0; c < C; ++c)
+        // Delay gainDelta by upsampler group delay so gain lands on the exact same sBand sample.
+        dsp.gainUpDelay.process(gainDelta, gainAligned, 0, n, upGainDelay[Q]);
+        bool anyGain = gainActive;
+        if (!anyGain)
         {
-            upsample<std::size(up0), std::size(down0)>(inPtr[c], dsp.first.audUp[c], up0x2.data(), a1[c], n);
-            upsample<std::size(up0), std::size(down0)>(sideBuf[c], dsp.first.sideUp[c], up0x2.data(), s1[c], n);
-            upsample<std::size(up1), std::size(down1)>(a1[c], dsp.second.audUp[c], up1x2.data(), a2[c], n * 2);
-            upsample<std::size(up1), std::size(down1)>(s1[c], dsp.second.sideUp[c], up1x2.data(), s2[c], n * 2);
-            upsample<std::size(up2), std::size(down2)>(a2[c], dsp.third.audUp[c], up2x2.data(), a3[c], n * 4);
-            upsample<std::size(up2), std::size(down2)>(s2[c], dsp.third.sideUp[c], up2x2.data(), s3[c], n * 4);
+            for (int i = 0; i < n; ++i)
+                if (gainAligned[i] != 0.f)
+                {
+                    anyGain = true;
+                    break;
+                }
         }
-        const float* aud[2] = {a3[0], C == 2 ? a3[1] : nullptr};
-        const float* sid[2] = {s3[0], C == 2 ? s3[1] : nullptr};
-        float* dst[2] = {a3[0], C == 2 ? a3[1] : nullptr};
-        runComp(aud, sid, dst, n * 8);
-        for (int c = 0; c < C; ++c)
+        if (anyGain)
+            dsp.osActiveFrames = 256;
+
+        if (dsp.osActiveFrames == 0)
         {
-            downsample<std::size(up2), std::size(down2)>(a3[c], dsp.third.evenDn[c], dsp.third.oddDn[c], down2, a2[c],
-                                                         n * 4);
-            downsample<std::size(up1), std::size(down1)>(a2[c], dsp.second.evenDn[c], dsp.second.oddDn[c], down1,
-                                                         a1[c], n * 2);
-            downsample<std::size(up0), std::size(down0)>(a1[c], dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
-                                                         procBuf[c], n);
-            constexpr float alpha = 1.f / 7.f;
-            float prev = dsp.previous[c], ap = dsp.allpass[c];
-            for (int t = 0; t < n; ++t)
+            // Exact fast-skip: keep upsampler history warm, skip FIR MACs while delta is identically 0.
+            for (int c = 0; c < C; ++c)
             {
-                float y = procBuf[c][t];
-                ap = prev + (y - ap) * alpha;
-                prev = y;
-                procBuf[c][t] = ap;
+                upsampleHistoryOnly<std::size(up0), std::size(down0)>(sBandLa[c], dsp.first.audUp[c], n);
+                std::memset(deltaBuf[c], 0, size_t(n) * sizeof(float));
             }
-            dsp.previous[c] = prev;
-            dsp.allpass[c] = ap;
+            dsp.lastGainDelta = 0.f;
+        }
+        else
+        {
+            const float prevG = dsp.lastGainDelta;
+            dsp.lastGainDelta = gainAligned[n - 1];
+            dsp.osActiveFrames = std::max(0, dsp.osActiveFrames - n);
+
+            if constexpr (Q == 1)
+            {
+                alignas(32) float a1[B * 2];
+                for (int c = 0; c < C; ++c)
+                {
+                    upsample<std::size(up0), std::size(down0)>(sBandLa[c], dsp.first.audUp[c], up0x2.data(), a1, n);
+                    interpGainAndMul<2>(a1, gainAligned, prevG, n);
+                    downsample<std::size(up0), std::size(down0)>(a1, dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
+                                                                 deltaBuf[c], n);
+                }
+            }
+            else if constexpr (Q == 2)
+            {
+                alignas(32) float a1[B * 2], a2[B * 4];
+                for (int c = 0; c < C; ++c)
+                {
+                    upsample<std::size(up0), std::size(down0)>(sBandLa[c], dsp.first.audUp[c], up0x2.data(), a1, n);
+                    upsample<std::size(up1), std::size(down1)>(a1, dsp.second.audUp[c], up1x2.data(), a2, n * 2);
+                    interpGainAndMul<4>(a2, gainAligned, prevG, n);
+                    downsample<std::size(up1), std::size(down1)>(a2, dsp.second.evenDn[c], dsp.second.oddDn[c], down1,
+                                                                 a1, n * 2);
+                    downsample<std::size(up0), std::size(down0)>(a1, dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
+                                                                 deltaBuf[c], n);
+                    float prev = dsp.previous[c], ap = dsp.allpass[c];
+                    for (int t = 0; t < n; ++t)
+                    {
+                        float y = deltaBuf[c][t];
+                        ap = prev + (y - ap) * -0.2f;
+                        prev = y;
+                        deltaBuf[c][t] = ap;
+                    }
+                    dsp.previous[c] = prev;
+                    dsp.allpass[c] = ap;
+                }
+            }
+            else
+            {
+                alignas(32) float a1[B * 2], a2[B * 4], a3[B * 8];
+                for (int c = 0; c < C; ++c)
+                {
+                    upsample<std::size(up0), std::size(down0)>(sBandLa[c], dsp.first.audUp[c], up0x2.data(), a1, n);
+                    upsample<std::size(up1), std::size(down1)>(a1, dsp.second.audUp[c], up1x2.data(), a2, n * 2);
+                    upsample<std::size(up2), std::size(down2)>(a2, dsp.third.audUp[c], up2x2.data(), a3, n * 4);
+                    interpGainAndMul<8>(a3, gainAligned, prevG, n);
+                    downsample<std::size(up2), std::size(down2)>(a3, dsp.third.evenDn[c], dsp.third.oddDn[c], down2, a2,
+                                                                 n * 4);
+                    downsample<std::size(up1), std::size(down1)>(a2, dsp.second.evenDn[c], dsp.second.oddDn[c], down1,
+                                                                 a1, n * 2);
+                    downsample<std::size(up0), std::size(down0)>(a1, dsp.first.evenDn[c], dsp.first.oddDn[c], down0,
+                                                                 deltaBuf[c], n);
+                    constexpr float alpha = 1.f / 7.f;
+                    float prev = dsp.previous[c], ap = dsp.allpass[c];
+                    for (int t = 0; t < n; ++t)
+                    {
+                        float y = deltaBuf[c][t];
+                        ap = prev + (y - ap) * alpha;
+                        prev = y;
+                        deltaBuf[c][t] = ap;
+                    }
+                    dsp.previous[c] = prev;
+                    dsp.allpass[c] = ap;
+                }
+            }
         }
     }
 
     for (int c = 0; c < C; ++c)
-    {
-        dsp.processed.process(procBuf[c], procDelayed[c], c, n, delay[Q]);
-        dsp.detector.process(sideBuf[c], detDelayed[c], c, n, 70);
-    }
+        dsp.deltaDelay.process(deltaBuf[c], deltaAligned[c], c, n, osAlignDelay[Q]);
 
+    // 5. Phase-coherent output blend (Normal / Diff / Filter / Mix / Make Up / On-Off).
+    //    wetSig = cleanTotal + deltaAligned
+    //    mixed  = cleanTotal + deltaAligned * wet
+    //    diff   = cleanTotal - mixed = -deltaAligned * wet
     if (!dsp.outputRamping())
     {
         const float gn = dsp.gain.value * dsp.normal.value;
-        const float m1 = (gn - dsp.diff.value) * dsp.effect.value * dsp.on.value;
-        const float wP = m1 * dsp.wet.value;
-        const float wC = (m1 * dsp.dry.value + dsp.diff.value * dsp.effect.value * dsp.on.value) + dsp.off.value;
-        const float wD = dsp.filtered.value * dsp.on.value;
+        const float efOn = dsp.effect.value * dsp.on.value;
+        const float wC = gn * efOn + dsp.off.value;
+        const float wDelta = (gn - dsp.diff.value) * dsp.wet.value * efOn;
+        const float wDet = dsp.filtered.value * dsp.on.value;
         for (int c = 0; c < C; ++c)
-            mixSteady(procDelayed[c], cleanBuf[c], detDelayed[c], outPtr[c], n, wP, wC, wD);
+            mixSplitSteady(cleanTotal[c], deltaAligned[c], detTotal[c], outPtr[c], n, wC, wDelta, wDet);
     }
     else
     {
         for (int t = 0; t < n; ++t)
         {
-            float w = dsp.wet.next(), d = dsp.dry.next(), g = dsp.gain.next();
+            float w = dsp.wet.next(), g = dsp.gain.next();
+            dsp.dry.next();
             float nm = dsp.normal.next(), df = dsp.diff.next();
             float ef = dsp.effect.next(), fl = dsp.filtered.next();
             float ov = dsp.on.next(), fv = dsp.off.next();
             for (int c = 0; c < C; ++c)
             {
-                float cl = cleanBuf[c][t];
-                float y = procDelayed[c][t] * w + cl * d;
-                y = y * g * nm + (cl - y) * df;
-                y = y * ef + detDelayed[c][t] * fl;
+                float cl = cleanTotal[c][t];
+                float dm = deltaAligned[c][t] * w;
+                float y = (cl + dm) * g * nm - dm * df;
+                y = y * ef + detTotal[c][t] * fl;
                 outPtr[c][t] = y * ov + cl * fv;
             }
         }

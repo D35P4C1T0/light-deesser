@@ -112,7 +112,7 @@ void activate(LV2_Handle handle)
 void run(LV2_Handle handle, uint32_t count)
 {
     auto& p = *static_cast<Instance*>(handle);
-    *p.latency = 70;
+    *p.latency = float(light::DSP::totalLatency(p.rate));
     if (!count)
     {
         if (p.meter)

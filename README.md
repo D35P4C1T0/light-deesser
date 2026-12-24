@@ -1,6 +1,6 @@
 # Light Deesser
 
-A lightweight de-esser for Linux (x86-64 and ARM64, as LV2 and VST3) and macOS (Apple Silicon and Intel, as AU and VST3). Light Deesser listens for energy in a selected frequency band and reduces the level of the full signal when sibilance crosses the threshold. It processes mono or stereo audio in 32-bit float with a fixed latency of 70 samples.
+A lightweight, transparent split-band de-esser for Linux (x86-64 and ARM64, as LV2 and VST3) and macOS (Apple Silicon and Intel, as AU and VST3). Light Deesser isolates the selected sibilance band with a phase-coherent 4th-order Linkwitz-Riley crossover and attenuates only that band using a stereo-linked lookahead RMS detector, leaving vocal body and top-end air untouched. It processes mono or stereo audio in 32-bit float with constant latency across quality modes (70 samples + 4 ms lookahead, e.g. 262 samples at 48 kHz).
 
 ![Light Deesser editor showing 10.2 dB of gain reduction](editor.png)
 
@@ -8,7 +8,7 @@ A lightweight de-esser for Linux (x86-64 and ARM64, as LV2 and VST3) and macOS (
 
 The 412 × 292 editor embeds in X11 hosts (including through XWayland) on Linux and native Cocoa (`NSView`) hosts on macOS. Drag a slider to set a value, scroll for fine adjustments, or right-click to reset. After clicking a control, use Tab to move, arrow keys to adjust, Space to cycle choices and Home to reset.
 
-**S Reduction** shows how much gain the selected S band triggers across the full signal, before Mix and Make Up. It displays the larger of the two channels’ peak reductions and falls at 30 dB per second so short consonants remain visible. The bar spans 0–24 dB and the numeric readout continues above 24 dB. Bypass clears the meter.
+**S Reduction** shows how much gain reduction is applied to the selected S band, before Mix and Make Up. It falls at 30 dB per second so short consonants remain visible. The bar spans 0–24 dB and the numeric readout continues above 24 dB. Bypass clears the meter.
 
 ## Performance
 
@@ -16,9 +16,9 @@ The DSP runs a planar 128-sample block pipeline with architecture-specific SIMD 
 
 - **ARM64 (macOS Apple Silicon & Linux aarch64)**: 128-bit NEON with hardware FMA, `ld2`/`st2` half-band interleave, and `FPCR` flush-to-zero.
 - **x86-64 (Linux & macOS Intel)**: portable SSE2 baseline with automatic runtime dispatch to 256-bit AVX2+FMA (`MXCSR` FTZ/DAZ).
-- **Pipeline**: 3-section wavefront DF2T detector (with exact SVF state handoff during cutoff ramps), 4-accumulator symmetric half-band FIRs, inline minimax `fastDb` / `gainFromDb`, parallel stereo wavefront envelope smoothing, half-width mono processing, and silent-track auto-sleep.
+- **DSP design**: 6-biquad exact phase-coherent LR4 split-band crossover (`0.000 dB` unity sum, exact SVF state handoff during band ramps), stereo-linked 4 ms lookahead RMS detector with 8 ms hold and 2-stage triangular gain smoothing (zero onset overshoot, `< -145 dB` THD/IMD), oversampled S-band gain modulation (`1×–8×`) with exact quiet-block FIR skip, and silent-track auto-sleep.
 
-Typical single-core CPU usage at 48 kHz on Apple M4: ~0.08% (vocal) / ~0.12% (continuous broadband noise) at default **Good** (2×) stereo, ~0.34% at **Ultra** (8×) stereo, and ~0.001% on silent tracks.
+Typical single-core CPU usage at 48 kHz on Apple M4: ~0.085% (vocal) / ~0.094% (continuous broadband noise) at default **Good** (2×) stereo, ~0.16% at **Ultra** (8×) stereo, and ~0.001% on silent tracks.
 
 ## Build and install
 

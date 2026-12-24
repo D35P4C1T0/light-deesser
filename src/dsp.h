@@ -22,8 +22,19 @@ struct Ramp
         if (v == target)
             return;
         target = v;
+        if (n <= 0)
+        {
+            value = v;
+            left = 0;
+            return;
+        }
         left = n;
         step = exponential ? std::exp((std::log(v) - std::log(value)) / n) : (v - value) / n;
+    }
+    void snap(float v)
+    {
+        value = target = v;
+        left = 0;
     }
     float next(bool exponential = false)
     {
@@ -50,6 +61,12 @@ struct Ramp
 
 struct Filter
 {
+    enum class Mode
+    {
+        LP,
+        HP,
+        AP
+    };
     float g, h;
     void tune(float hz, double rate)
     {
@@ -59,14 +76,18 @@ struct Filter
     struct State
     {
         Pair a{}, b{};
-        Pair tick(Pair x, Filter c, bool high)
+        Pair tick(Pair x, Filter c, Mode mode)
         {
             Pair hp = (x - (c.g + std::numbers::sqrt2_v<float>)*a - b) * c.h;
             Pair bp = c.g * hp + a;
             a = c.g * hp + bp;
             Pair lp = c.g * bp + b;
             b = c.g * bp + lp;
-            return high ? hp : lp;
+            if (mode == Mode::HP)
+                return hp;
+            if (mode == Mode::LP)
+                return lp;
+            return lp - std::numbers::sqrt2_v<float> * bp + hp;
         }
         void snap()
         {
@@ -84,6 +105,10 @@ struct Filter
 namespace detail
 {
 constexpr int kBlockSize = 128;
+constexpr int kOsDelay = 70;
+constexpr int kMaxLookahead = 1024;
+constexpr int kMaxTotalLatency = kOsDelay + kMaxLookahead;
+constexpr int kMaxBoxLen = 512;
 
 template <size_t N> constexpr std::array<float, N> doubledTaps(const float (&t)[N])
 {
@@ -99,17 +124,32 @@ inline constexpr auto up2x2 = doubledTaps(up2);
 
 struct BiquadCoeffs
 {
-    float b0, b1, ma1, ma2;
+    float b0, b1, b2, ma1, ma2;
     double m00, m01, m10, m11, invDet;
 };
 
-inline BiquadCoeffs makeBiquad(Filter f, bool high)
+inline BiquadCoeffs makeBiquad(Filter f, Filter::Mode mode)
 {
     double g = f.g, h = f.h, sq2 = std::numbers::sqrt2;
-    double b0 = high ? h : h * g * g;
-    double b1 = high ? -2.0 * b0 : 2.0 * b0;
     double a1 = 2.0 * h * (g * g - 1.0);
     double a2 = h * (1.0 - sq2 * g + g * g);
+    double b0, b1, b2;
+    if (mode == Filter::Mode::HP)
+    {
+        b0 = b2 = h;
+        b1 = -2.0 * h;
+    }
+    else if (mode == Filter::Mode::LP)
+    {
+        b0 = b2 = h * g * g;
+        b1 = 2.0 * b0;
+    }
+    else // AP2: exact time-reversed denominator
+    {
+        b0 = a2;
+        b1 = a1;
+        b2 = 1.0;
+    }
     double k = g + sq2;
     // Probe zero-input SVF basis vectors (1,0) and (0,1) for exact SVF <-> DF2T state conversion.
     auto probe = [&](double a, double b) -> std::pair<double, double> {
@@ -119,7 +159,11 @@ inline BiquadCoeffs makeBiquad(Filter f, bool high)
             sa = g * hp + bp;
             double lp = g * bp + sb;
             sb = g * bp + lp;
-            return high ? hp : lp;
+            if (mode == Filter::Mode::HP)
+                return hp;
+            if (mode == Filter::Mode::LP)
+                return lp;
+            return lp - sq2 * bp + hp;
         };
         double y0 = step(a, b);
         double y1 = step(a, b);
@@ -128,20 +172,27 @@ inline BiquadCoeffs makeBiquad(Filter f, bool high)
     auto [m00, m10] = probe(1.0, 0.0);
     auto [m01, m11] = probe(0.0, 1.0);
     double det = m00 * m11 - m01 * m10;
-    return {float(b0), float(b1), float(-a1), float(-a2), m00, m01, m10, m11, det != 0.0 ? 1.0 / det : 0.0};
+    return {float(b0), float(b1), float(b2), float(-a1), float(-a2), m00, m01, m10, m11, det != 0.0 ? 1.0 / det : 0.0};
 }
 
-template <int MaxDelay> struct DelayLine
+template <int MaxDelay, int MaxCh = 2> struct DelayLine
 {
-    float hist[2][MaxDelay]{};
+    float hist[MaxCh][MaxDelay]{};
 
+    // Safely handles both out-of-place and in-place (src == dst) calls for n <= kBlockSize.
     void process(const float* src, float* dst, int ch, int n, int D)
     {
+        if (src == dst)
+        {
+            alignas(32) float tmp[kBlockSize];
+            std::memcpy(tmp, src, size_t(n) * sizeof(float));
+            process(tmp, dst, ch, n, D);
+            return;
+        }
         float* h = hist[ch];
         if (D == 0)
         {
-            if (dst != src)
-                std::memcpy(dst, src, size_t(n) * sizeof(float));
+            std::memcpy(dst, src, size_t(n) * sizeof(float));
         }
         else
         {
@@ -168,7 +219,6 @@ template <size_t U, size_t D> struct PlanarStage
     static constexpr int upHist = 2 * u - 1;
     static constexpr int dnHist = 2 * d - 1;
     float audUp[2][upHist]{};
-    float sideUp[2][upHist]{};
     float evenDn[2][dnHist]{};
     float oddDn[2][d]{};
 };
@@ -176,101 +226,90 @@ template <size_t U, size_t D> struct PlanarStage
 
 struct Compressor
 {
-    Ramp threshold{0}, ratio{1}, knee{0}, attack{0}, release{0};
-    float env[2][3]{};
-    float peak = 0;
-    double scale = 0;
-    float rise = 0, fall = 0, slope = 0, quiet = 0;
+    Ramp threshold{-20}, ratio{4}, knee{10};
+    float rmsSq = 0.f;
+    float env = 0.f;
+    int holdLeft = 0;
+    int holdSamples = 384;
+    float rmsAtt = 0.f;
+    float rmsRel = 0.f;
+    float attCoeff = 0.f;
+    float relCoeff = 0.f;
+    float slope = 0.75f;
+    float quietSq = 0.f;
+    float peak = 0.f;
 
-    void configure(double hz, float db, float r, float width, bool reset)
+    // 2-stage boxcar (triangular) gain smoother centered inside the 3.0 ms lookahead.
+    float box1[detail::kMaxBoxLen]{};
+    float box2[detail::kMaxBoxLen]{};
+    double boxSum1 = 0.0, boxSum2 = 0.0;
+    int boxLen = 72;
+    int boxPos = 0;
+
+    void configure(double hz, float db, float r, float width, int lookahead, bool snapInit)
     {
-        int n = int(hz * .05);
+        int n = snapInit ? 0 : int(hz * .05);
         threshold.set(db, n);
         ratio.set(r, n, true);
         knee.set(width, n);
-        attack.set(2, n);
-        release.set(10, n);
-        if (reset)
+        if (snapInit)
         {
-            *this = Compressor{{db}, {r}, {width}, {2}, {10}};
+            threshold.snap(db);
+            ratio.snap(r);
+            knee.snap(width);
         }
-        // Leave a margin below the knee so rounding cannot change the gain.
-        quiet = std::pow(10.f, (db - width - 0.01f) * .05f);
-        scale = -2000 * std::numbers::pi / hz;
+        rmsAtt = float(std::exp(-1.0 / (0.0004 * hz)));
+        rmsRel = float(std::exp(-1.0 / (0.0025 * hz)));
+        attCoeff = float(std::exp(-1.0 / (0.00015 * hz)));
+        relCoeff = float(std::exp(-1.0 / (0.035 * hz)));
+        holdSamples = std::max(1, int(std::lround(0.008 * hz)));
+        int newBox = std::clamp((lookahead * 2) / 5, 1, detail::kMaxBoxLen);
+        if (newBox != boxLen || snapInit)
+        {
+            std::memset(box1, 0, sizeof(box1));
+            std::memset(box2, 0, sizeof(box2));
+            boxSum1 = boxSum2 = 0.0;
+            boxPos = 0;
+            boxLen = newBox;
+        }
+        // Threshold calibrated against peak-equivalent RMS: 10*log10(2 * rmsSq) = db.
+        quietSq = 0.5f * std::pow(10.f, (db - width - 0.05f) * 0.1f);
         update();
     }
     void startPlayback()
     {
-        // A transport start finishes parameter ramps without clearing the envelope.
-        for (auto r : {&threshold, &ratio, &knee, &attack, &release})
+        for (auto* r : {&threshold, &ratio, &knee})
         {
             r->value = r->target;
             r->left = 0;
         }
         update();
     }
-    void update()
-    {
-        rise = attack.value < .001f ? 0 : float(std::exp(scale / attack.value));
-        fall = release.value < .001f ? 0 : float(std::exp(scale / release.value));
-        slope = 1.f - 1.f / ratio.value;
-    }
-    bool ramping() const
-    {
-        return attack.left || release.left || ratio.left || threshold.left || knee.left;
-    }
+    void update() { slope = 1.f - 1.f / ratio.value; }
+    bool ramping() const { return ratio.left || threshold.left || knee.left; }
     void advanceRamps(int n)
     {
-        bool upd = attack.left || release.left || ratio.left;
-        attack.advance(n);
-        release.advance(n);
+        bool upd = ratio.left != 0;
         ratio.advance(n, true);
         threshold.advance(n);
         knee.advance(n);
         if (upd)
             update();
     }
-    void processRamping(const float* const aud[2], const float* const side[2], float* const out[2], int channels,
-                        int count)
+    void snapSilent()
     {
-        for (int t = 0; t < count; ++t)
+        if (rmsSq <= 1.e-16f)
+            rmsSq = 0.f;
+        if (env <= 1.e-8f)
+            env = 0.f;
+        if (env == 0.f && std::abs(boxSum1) <= 1.e-9 && std::abs(boxSum2) <= 1.e-9)
         {
-            if (attack.left || release.left || ratio.left)
-            {
-                attack.next();
-                release.next();
-                ratio.next(true);
-                update();
-            }
-            float quietLimit = (threshold.left || knee.left) ? 1.e-5f : quiet;
-            float th = threshold.next(), k = knee.next();
-            float inv4k = k > 0.f ? slope * 0.25f / k : 0.f;
-            for (int c = 0; c < channels; ++c)
-            {
-                float v = std::abs(side[c][t]);
-                float db = v > quietLimit ? simd::fastDbScalar(v) : -100.f;
-                float reduction = 0.f;
-                if (db > th - k)
-                {
-                    float over = db - th;
-                    if (db >= th + k)
-                        reduction = over * slope;
-                    else
-                    {
-                        over += k;
-                        reduction = over * over * inv4k;
-                    }
-                }
-                for (float& e : env[c])
-                {
-                    e = reduction + (e - reduction) * (reduction > e ? rise : fall);
-                    reduction = e;
-                }
-                peak = std::max(peak, reduction);
-                float gain = reduction == 0.f ? 1.f : simd::gainFromDbScalar(reduction);
-                out[c][t] = aud[c][t] * gain;
-            }
+            boxSum1 = boxSum2 = 0.0;
         }
+    }
+    bool isZero() const
+    {
+        return rmsSq == 0.f && env == 0.f && boxSum1 == 0.0 && boxSum2 == 0.0;
     }
 };
 
@@ -312,42 +351,66 @@ namespace detail
 
 struct DSP
 {
-    // Ramp both detector cutoffs from 5 Hz over the first 50 ms.
-    Ramp low{5}, high{5}, dry{0}, wet{1}, gain{1}, normal{1}, diff{0}, filtered{0}, effect{1}, off{0}, on{1};
+    static int lookaheadSamples(double hz)
+    {
+        if (!(hz > 0.0))
+            return 192;
+        return std::clamp(int(std::lround(hz * 0.004)), 16, detail::kMaxLookahead);
+    }
+    static int totalLatency(double hz) { return detail::kOsDelay + lookaheadSamples(hz); }
+
+    Ramp low{3000}, high{13500}, dry{0}, wet{1}, gain{1}, normal{1}, diff{0}, filtered{0}, effect{1}, off{0}, on{1};
     Filter hp{}, lp{};
-    Filter::State filters[3][4]{};
-    // Steady-state DF2T detector biquads (exact state equivalence with SVF filters).
-    float bqS1[2][12]{}, bqS2[2][12]{};
-    detail::BiquadCoeffs bqHp{}, bqLp{};
+    // 6-biquad phase-coherent LR4 split: 4 S-band SVFs [HP_L, HP_L, LP_H, LP_H] + 2 allpass SVFs [AP_L, AP_H].
+    Filter::State svfSBand[4]{};
+    Filter::State svfAllpass[2]{};
+    // Steady-state DF2T states (exact algebraic equivalence with SVFs).
+    float bqS1[2][4]{}, bqS2[2][4]{};
+    float apS1[2][2]{}, apS2[2][2]{};
+    detail::BiquadCoeffs bqHp{}, bqLp{}, bqApL{}, bqApH{};
     bool bqActive = false;
 
     Compressor comp;
     detail::PlanarStage<std::size(up0), std::size(down0)> first;
     detail::PlanarStage<std::size(up1), std::size(down1)> second;
     detail::PlanarStage<std::size(up2), std::size(down2)> third;
-    detail::DelayLine<70> dryDelay, detector, processed, bypassed;
+    detail::DelayLine<detail::kMaxTotalLatency> cleanDelay, detectorDelay, bypassed;
+    detail::DelayLine<detail::kMaxLookahead> sBandLaDelay;
+    detail::DelayLine<detail::kOsDelay> deltaDelay;
+    detail::DelayLine<40, 1> gainUpDelay;
+
     float previous[2]{}, allpass[2]{};
-    int quality = 1, compressorQuality = 1;
+    float lastGainDelta = 0.f;
+    int osActiveFrames = 0;
+    int quality = 1;
+    int lookahead = 192;
     double rate = 0;
     bool bypass = false;
     bool playing = false;
     float meter = 0;
-    int silentFrames = 256;
+    int silentFrames = 2048;
 
     void syncToSvf()
     {
         if (!bqActive)
             return;
         for (int c = 0; c < 2; ++c)
-            for (int s = 0; s < 3; ++s)
-                for (int j = 0; j < 4; ++j)
-                {
-                    int idx = s * 4 + j;
-                    const auto& co = (j < 2) ? bqHp : bqLp;
-                    double s1 = bqS1[c][idx], s2 = bqS2[c][idx];
-                    filters[s][j].a[c] = float((co.m11 * s1 - co.m01 * s2) * co.invDet);
-                    filters[s][j].b[c] = float((-co.m10 * s1 + co.m00 * s2) * co.invDet);
-                }
+        {
+            for (int j = 0; j < 4; ++j)
+            {
+                const auto& co = (j < 2) ? bqHp : bqLp;
+                double s1 = bqS1[c][j], s2 = bqS2[c][j];
+                svfSBand[j].a[c] = float((co.m11 * s1 - co.m01 * s2) * co.invDet);
+                svfSBand[j].b[c] = float((-co.m10 * s1 + co.m00 * s2) * co.invDet);
+            }
+            for (int j = 0; j < 2; ++j)
+            {
+                const auto& co = (j == 0) ? bqApL : bqApH;
+                double s1 = apS1[c][j], s2 = apS2[c][j];
+                svfAllpass[j].a[c] = float((co.m11 * s1 - co.m01 * s2) * co.invDet);
+                svfAllpass[j].b[c] = float((-co.m10 * s1 + co.m00 * s2) * co.invDet);
+            }
+        }
         bqActive = false;
     }
 
@@ -355,18 +418,27 @@ struct DSP
     {
         if (bqActive)
             return;
-        bqHp = detail::makeBiquad(hp, true);
-        bqLp = detail::makeBiquad(lp, false);
+        bqHp = detail::makeBiquad(hp, Filter::Mode::HP);
+        bqLp = detail::makeBiquad(lp, Filter::Mode::LP);
+        bqApL = detail::makeBiquad(hp, Filter::Mode::AP);
+        bqApH = detail::makeBiquad(lp, Filter::Mode::AP);
         for (int c = 0; c < 2; ++c)
-            for (int s = 0; s < 3; ++s)
-                for (int j = 0; j < 4; ++j)
-                {
-                    int idx = s * 4 + j;
-                    const auto& co = (j < 2) ? bqHp : bqLp;
-                    double a = filters[s][j].a[c], b = filters[s][j].b[c];
-                    bqS1[c][idx] = float(co.m00 * a + co.m01 * b);
-                    bqS2[c][idx] = float(co.m10 * a + co.m11 * b);
-                }
+        {
+            for (int j = 0; j < 4; ++j)
+            {
+                const auto& co = (j < 2) ? bqHp : bqLp;
+                double a = svfSBand[j].a[c], b = svfSBand[j].b[c];
+                bqS1[c][j] = float(co.m00 * a + co.m01 * b);
+                bqS2[c][j] = float(co.m10 * a + co.m11 * b);
+            }
+            for (int j = 0; j < 2; ++j)
+            {
+                const auto& co = (j == 0) ? bqApL : bqApH;
+                double a = svfAllpass[j].a[c], b = svfAllpass[j].b[c];
+                apS1[c][j] = float(co.m00 * a + co.m01 * b);
+                apS2[c][j] = float(co.m10 * a + co.m11 * b);
+            }
+        }
         bqActive = true;
     }
 
@@ -381,30 +453,48 @@ struct DSP
 
     void configure(Settings s, double hz)
     {
-        if (quality != s.quality)
+        bool firstInit = (rate == 0.0 || rate != hz);
+        if (quality != s.quality || firstInit)
         {
             first = {};
             second = {};
             third = {};
+            gainUpDelay = {};
             previous[0] = previous[1] = allpass[0] = allpass[1] = 0.f;
+            lastGainDelta = 0.f;
+            osActiveFrames = 0;
             quality = s.quality;
         }
         bypass = s.bypass;
         if (bypass)
+        {
+            if (firstInit)
+            {
+                rate = hz;
+                lookahead = lookaheadSamples(hz);
+            }
             return; // Apply pending controls when processing resumes.
-        int n = int(.05 * hz);
+        }
+        int n = firstInit ? 0 : int(.05 * hz);
         constexpr float bands[][2] = {{700, 6400}, {1200, 6400}, {3000, 13500}, {3000, 20000}};
-        low.set(std::min(bands[s.band][0], float(hz) * .475f), n);
-        high.set(std::min(bands[s.band][1], float(hz) * .475f), n);
-        if (!rate || rate != hz)
+        float loHz = std::min(bands[s.band][0], float(hz) * .475f);
+        float hiHz = std::min(bands[s.band][1], float(hz) * .475f);
+        if (firstInit)
         {
             syncToSvf();
-            hp.tune(low.value, hz);
-            lp.tune(high.value, hz);
+            low.snap(loHz);
+            high.snap(hiHz);
+            hp.tune(loHz, hz);
+            lp.tune(hiHz, hz);
+        }
+        else
+        {
+            low.set(loHz, n);
+            high.set(hiHz, n);
         }
         rate = hz;
-        comp.configure(rate * (1 << s.quality), s.threshold, s.ratio, s.knee, compressorQuality != quality);
-        compressorQuality = quality;
+        lookahead = lookaheadSamples(hz);
+        comp.configure(rate, s.threshold, s.ratio, s.knee, lookahead, firstInit);
         wet.set(s.mix, n);
         dry.set(1 - s.mix, n);
         gain.set(std::pow(10.f, s.makeup * .05f), n);
@@ -424,23 +514,27 @@ struct DSP
 
     bool statesZero(int channels) const
     {
+        if (!comp.isZero() || osActiveFrames != 0)
+            return false;
         for (int c = 0; c < channels; ++c)
         {
-            for (float e : comp.env[c])
-                if (e != 0.f)
-                    return false;
             if (bqActive)
             {
-                for (int j = 0; j < 12; ++j)
+                for (int j = 0; j < 4; ++j)
                     if (bqS1[c][j] != 0.f || bqS2[c][j] != 0.f)
+                        return false;
+                for (int j = 0; j < 2; ++j)
+                    if (apS1[c][j] != 0.f || apS2[c][j] != 0.f)
                         return false;
             }
             else
             {
-                for (const auto& sec : filters)
-                    for (const auto& f : sec)
-                        if (f.a[c] != 0.f || f.b[c] != 0.f)
-                            return false;
+                for (const auto& f : svfSBand)
+                    if (f.a[c] != 0.f || f.b[c] != 0.f)
+                        return false;
+                for (const auto& f : svfAllpass)
+                    if (f.a[c] != 0.f || f.b[c] != 0.f)
+                        return false;
             }
         }
         return true;
@@ -458,7 +552,7 @@ struct DSP
             hp.tune(low.value, rate);
         if (retuneHigh)
             lp.tune(high.value, rate);
-        comp.advanceRamps(n << quality);
+        comp.advanceRamps(n);
         wet.advance(n);
         dry.advance(n);
         gain.advance(n);
@@ -472,22 +566,25 @@ struct DSP
 
     void snapStates(int channels)
     {
-        for (int c = 0; c < channels; ++c)
-            for (float& e : comp.env[c])
-                if (std::abs(e) <= 1.e-8f)
-                    e = 0.f;
+        comp.snapSilent();
         if (bqActive)
         {
             for (int c = 0; c < channels; ++c)
-                for (int j = 0; j < 12; ++j)
+            {
+                for (int j = 0; j < 4; ++j)
                     if (std::abs(bqS1[c][j]) <= 1.e-8f && std::abs(bqS2[c][j]) <= 1.e-8f)
                         bqS1[c][j] = bqS2[c][j] = 0.f;
+                for (int j = 0; j < 2; ++j)
+                    if (std::abs(apS1[c][j]) <= 1.e-8f && std::abs(apS2[c][j]) <= 1.e-8f)
+                        apS1[c][j] = apS2[c][j] = 0.f;
+            }
         }
         else
         {
-            for (auto& section : filters)
-                for (auto& f : section)
-                    f.snap();
+            for (auto& f : svfSBand)
+                f.snap();
+            for (auto& f : svfAllpass)
+                f.snap();
         }
     }
 
@@ -508,17 +605,18 @@ struct DSP
         comp.peak = 0;
         if (bypass)
         {
+            const int totLat = detail::kOsDelay + lookahead;
             for (int pos = 0; pos < count; pos += detail::kBlockSize)
             {
                 int n = std::min(detail::kBlockSize, count - pos);
                 for (int c = 0; c < channels; ++c)
-                    bypassed.process(in[c] + pos, out[c] + pos, c, n, 70);
+                    bypassed.process(in[c] + pos, out[c] + pos, c, n, totLat);
             }
             meter = 0.f;
             return;
         }
 
-        // Silent-track auto-sleep: exact bit-for-bit silence when input & all internal states are zero.
+        const int sleepThreshold = detail::kOsDelay + lookahead + 256;
         bool allZero = true;
         for (int c = 0; c < channels && allZero; ++c)
         {
@@ -535,7 +633,7 @@ struct DSP
         }
         if (allZero)
         {
-            if (silentFrames >= 256 && statesZero(channels))
+            if (silentFrames >= sleepThreshold && statesZero(channels))
             {
                 advanceAllRamps(count);
                 for (int c = 0; c < channels; ++c)
@@ -574,7 +672,7 @@ struct DSP
 
         snapStates(channels);
         if (allZero && statesZero(channels))
-            silentFrames = std::min(256, silentFrames + count);
+            silentFrames = std::min(sleepThreshold, silentFrames + count);
         else if (!allZero)
             silentFrames = 0;
 

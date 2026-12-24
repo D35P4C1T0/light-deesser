@@ -494,8 +494,9 @@ OSStatus auGetProperty(void* self, AudioUnitPropertyID id, AudioUnitScope scope,
         return noErr;
     }
     case kAudioUnitProperty_Latency:
-        return (scope == kAudioUnitScope_Global && elem == 0) ? writeVal(Float64(70.0 / au->sampleRate))
-                                                              : kAudioUnitErr_InvalidScope;
+        return (scope == kAudioUnitScope_Global && elem == 0)
+                   ? writeVal(Float64(light::DSP::totalLatency(au->sampleRate)) / au->sampleRate)
+                   : kAudioUnitErr_InvalidScope;
     case kAudioUnitProperty_TailTime:
         return (scope == kAudioUnitScope_Global && elem == 0) ? writeVal(Float64(0.1)) : kAudioUnitErr_InvalidScope;
     case kAudioUnitProperty_BypassEffect:

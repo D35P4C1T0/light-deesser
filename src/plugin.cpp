@@ -71,7 +71,7 @@ class Processor final : public AudioEffect
             return kInvalidArgument;
         return AudioEffect::setupProcessing(setup);
     }
-    uint32 PLUGIN_API getLatencySamples() override { return 70; }
+    uint32 PLUGIN_API getLatencySamples() override { return uint32(light::DSP::totalLatency(processSetup.sampleRate)); }
     tresult PLUGIN_API setActive(TBool active) override
     {
         if (active)
